@@ -1,4 +1,4 @@
-import { preparedWorkId } from '../../shared/app-links.ts';
+import { preparedWorkId, taskPageId } from '../../shared/app-links.ts';
 
 export const analyticsHost = 'app.example';
 
@@ -23,6 +23,7 @@ export function analyticsRoute(value: string) {
     if (preparedWorkId(path)) return '/prepared';
     if (/^\/bot\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(path))
       return '/';
+    if (taskPageId(path)) return '/tasks';
     if (
       [
         '/settings/models',

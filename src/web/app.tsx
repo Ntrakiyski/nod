@@ -11,7 +11,7 @@ import { Vault } from './pages/vault';
 import { Apps } from './pages/apps';
 import { Channels } from './pages/channels';
 import { Payment } from './pages/payment';
-import { Scheduled } from './pages/tasks';
+import { Scheduled, TaskPage } from './pages/tasks';
 import { PreparedWork } from './pages/prepared';
 import { useAppState } from './hooks/use-app-state';
 import { useChatUnread } from './hooks/use-chat-unread';
@@ -29,7 +29,7 @@ import { SleepNotice, useSleepNotice } from './components/sleep-notice';
 import { FeedbackDialog } from './components/feedback';
 import { createFeedbackCapture } from './lib/feedback-capture';
 import { navigate, replaceNavigation, sidebarItems, subscribeNavigation } from './lib/navigation';
-import { appPagePath, preparedWorkId } from '../shared/app-links';
+import { appPagePath, preparedWorkId, taskPageId } from '../shared/app-links';
 import { BrowserWindow } from './pages/browser';
 import { readUiPreference, writeUiPreference } from './lib/ui-preferences';
 import type { AccountPreferences, AccountUpdate, SessionResponse } from '../shared/account';
@@ -364,9 +364,17 @@ function Workspace({
                 <Scheduled onAsk={askInChat} activity={connected ? state?.activity : undefined} />
               )}
               {preparedWorkId(path) && <PreparedWork key={path} id={preparedWorkId(path)!} />}
+              {taskPageId(path) && (
+                <TaskPage
+                  key={path}
+                  id={taskPageId(path)!}
+                  activity={connected ? state?.activity : undefined}
+                />
+              )}
               {settings}
               {!settingsPage(path) &&
                 !preparedWorkId(path) &&
+                !taskPageId(path) &&
                 !(openBotId && (openBot || !state)) &&
                 !sidebarItems.some((item) => item.path === path) && (
                   <div className="empty-state">
@@ -769,7 +777,8 @@ function AccountApp({
               settingsPage(path) ||
               sidebarItems.some((item) => item.path === path) ||
               botIdOf(path) ||
-              preparedWorkId(path)
+              preparedWorkId(path) ||
+              taskPageId(path)
             ? path
             : '/not-found',
     );
