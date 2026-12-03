@@ -220,6 +220,26 @@ export async function openDevtools(url: string, targetId: string, signal?: Abort
     walk((await send('Page.getFrameTree', {}, session)).frameTree as FrameNode);
     return frames;
   };
+  const documents = async () => {
+    const { targetInfos } = (await send('Target.getTargets')) as {
+      targetInfos: Array<{ targetId: string; type: string }>;
+    };
+    const loaders = new Set<string>();
+    for (const target of targetInfos.filter((item) => item.type === 'page')) {
+      const { sessionId } = (await send('Target.attachToTarget', {
+        targetId: target.targetId,
+        flatten: true,
+      })) as { sessionId: string };
+      try {
+        const [main] = await tree(sessionId);
+        if (!main?.loaderId) throw new Error('An open browser page could not be identified.');
+        loaders.add(main.loaderId);
+      } finally {
+        await send('Target.detachFromTarget', { sessionId }).catch(() => {});
+      }
+    }
+    return loaders;
+  };
   const world = async (session: string, frameId: string) => {
     const key = `${session}:${frameId}`;
     const known = worlds.get(key);
@@ -242,7 +262,7 @@ export async function openDevtools(url: string, targetId: string, signal?: Abort
     return result?.value;
   };
 
-  const documents = async () =>
+  const documentFingerprint = async () =>
     JSON.stringify(
       await Promise.all(
         [...sessions].map(async (session) =>
@@ -256,12 +276,12 @@ export async function openDevtools(url: string, targetId: string, signal?: Abort
     shadows?: 'document' | 'focus',
     strict = Boolean(shadows),
   ) {
-    const before = await documents();
+    const before = await documentFingerprint();
     const first = await inspectFrames(expression, shadows, strict).then(
       (value) => ({ value }),
       (error: unknown) => ({ error }),
     );
-    if ((await documents()) === before) {
+    if ((await documentFingerprint()) === before) {
       if ('error' in first) throw first.error;
       return first.value;
     }
@@ -847,19 +867,9 @@ export async function openDevtools(url: string, targetId: string, signal?: Abort
       return main.loaderId;
     },
     async alive(loaderId: string) {
-      const { targetInfos } = (await send('Target.getTargets')) as {
-        targetInfos: Array<{ targetId: string; type: string }>;
-      };
-      for (const target of targetInfos.filter((item) => item.type === 'page')) {
-        const { sessionId } = (await send('Target.attachToTarget', {
-          targetId: target.targetId,
-          flatten: true,
-        })) as { sessionId: string };
-        const [main] = await tree(sessionId);
-        if (main?.loaderId === loaderId) return true;
-      }
-      return false;
+      return (await documents()).has(loaderId);
     },
+    documents,
     close() {
       socket.close();
     },

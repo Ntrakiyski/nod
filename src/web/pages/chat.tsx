@@ -423,6 +423,7 @@ export function Chat({
   connected = true,
   refresh,
   initialFocusMessageId,
+  initialFocusTaskId,
   toolbarActions,
   visible = true,
   readCursor,
@@ -448,6 +449,7 @@ export function Chat({
   connected?: boolean;
   refresh(): Promise<void>;
   initialFocusMessageId?: string;
+  initialFocusTaskId?: string;
   toolbarActions?: HTMLElement | null;
   visible?: boolean;
   readCursor?: ChatReadCursor | null;
@@ -520,7 +522,11 @@ export function Chat({
     id: string;
     pages: number;
     taskId?: string;
-  } | null>(() => (initialFocusMessageId ? { id: initialFocusMessageId, pages: 0 } : null));
+  } | null>(() =>
+    initialFocusMessageId
+      ? { id: initialFocusMessageId, pages: 0, taskId: initialFocusTaskId }
+      : null,
+  );
   const [optimistic, setOptimistic] = useState<
     Array<{ threadId: string; message: Message; audio?: ImagePreview }>
   >([]);
@@ -2837,7 +2843,7 @@ export function Chat({
                   routed={connected ? routed : undefined}
                 />
               )}
-              {connected && !chat && (
+              {connected && visible && (
                 <TaskLine
                   tasks={state.tasks ?? []}
                   live={live}

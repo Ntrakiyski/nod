@@ -128,7 +128,7 @@ function Workspace({
   );
   const [mainTools, setMainTools] = useState<HTMLDivElement | null>(null);
   const [pendingMessageFocus, setPendingMessageFocus] = useState(initialFocusMessageId);
-  const [botFocus, setBotFocus] = useState<{ botId: string; messageId: string }>();
+  const [botFocus, setBotFocus] = useState<{ botId: string; messageId: string; taskId?: string }>();
   useEffect(() => {
     if (botFocus && path !== botPath(botFocus.botId)) setBotFocus(undefined);
   }, [path]);
@@ -210,10 +210,16 @@ function Workspace({
   }, [notificationTarget, state]);
   useEffect(() => {
     const focusMessage = (event: Event) => {
-      const detail = (event as CustomEvent<{ messageId?: unknown; botId?: unknown }>).detail;
+      const detail = (
+        event as CustomEvent<{ messageId?: unknown; botId?: unknown; taskId?: unknown }>
+      ).detail;
       if (typeof detail?.messageId !== 'string') return;
       if (typeof detail.botId === 'string') {
-        setBotFocus({ botId: detail.botId, messageId: detail.messageId });
+        setBotFocus({
+          botId: detail.botId,
+          messageId: detail.messageId,
+          taskId: typeof detail.taskId === 'string' ? detail.taskId : undefined,
+        });
         return navigate(botPath(detail.botId));
       }
       if (!state) setPendingMessageFocus(detail.messageId);
@@ -339,6 +345,7 @@ function Workspace({
                   key={openBot.id}
                   bot={openBot}
                   focusMessageId={botFocus?.botId === openBot.id ? botFocus.messageId : undefined}
+                  focusTaskId={botFocus?.botId === openBot.id ? botFocus.taskId : undefined}
                   ownerId={ownerId}
                   state={state}
                   streams={streams}

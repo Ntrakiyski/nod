@@ -190,8 +190,9 @@ export async function createChatVerification(
           await client.query(
             `SELECT u.id,q.request_id FROM messages m JOIN turns u ON u.id=m.turn_id
              LEFT JOIN chat_verification_questions q ON q.message_id=m.id
-             WHERE m.id=$1 AND m.owner_id=$2 AND u.owner_id=$2 AND u.channel=$3 AND m.thread_id=$4`,
-            [input.replyToMessageId, options.ownerId, channel, thread.id],
+             WHERE m.id=$1 AND m.owner_id=$2 AND u.owner_id=$2 AND u.channel=$3 AND m.thread_id=$4
+               AND m.bot_id IS NOT DISTINCT FROM $5::uuid`,
+            [input.replyToMessageId, options.ownerId, channel, thread.id, input.botId ?? null],
           )
         ).rows[0];
         if (!target) throw conflict('The reply is unavailable in this conversation.');
@@ -203,7 +204,7 @@ export async function createChatVerification(
           requestId ||
           (
             await client.query(
-              `SELECT 1 FROM ${codeRequests} WHERE owner_id=$1 AND thread_id=$2 AND turn_id=$3 LIMIT 1`,
+              `SELECT 1 FROM ${codeRequests} r WHERE r.owner_id=$1 AND r.thread_id=$2 AND r.turn_id=$3 LIMIT 1`,
               [options.ownerId, thread.id, turnId],
             )
           ).rowCount

@@ -167,7 +167,11 @@ export interface Computer {
     input: BrowserHandoffInput,
     signal?: AbortSignal,
   ): Promise<string | void>;
-  view(threadId: string, signal: AbortSignal): AsyncIterable<BrowserViewFrame>;
+  view(
+    threadId: string,
+    signal: AbortSignal,
+    options?: { watch?: boolean },
+  ): AsyncIterable<BrowserViewFrame>;
   typedLogin?(threadId: string, since: number): Promise<TypedLogin | undefined>;
   screenStatus(threadId: string): {
     state: 'live' | 'last_known' | 'unavailable';

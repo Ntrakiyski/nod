@@ -8,6 +8,7 @@ import {
   CircleCheck,
   CircleSlash,
   Clock,
+  Eye,
   Globe2,
   Hourglass,
   Link2,
@@ -41,6 +42,7 @@ import { ScheduleRow } from './schedule';
 import { ScheduleIdeas } from '../components/schedule-ideas';
 import { TaskActivity } from '../components/task-activity';
 import { LiveLine } from '../components/live-line';
+import { BrowserWatch } from '../components/browser-watch';
 import { WorkModel } from '../components/model-choices';
 
 const icons = {
@@ -101,6 +103,10 @@ export function TaskCard({ task, live, page }: { task: Task; live?: Activity; pa
   const headingId = useId();
   const [expanded, setExpanded] = useState(Boolean(page));
   const [showActivity, setShowActivity] = useState(false);
+  const [watching, setWatching] = useState(false);
+  useEffect(() => {
+    if (task.status !== 'working') setWatching(false);
+  }, [task.status]);
   const [showCommands, setShowCommands] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState('');
@@ -321,6 +327,20 @@ export function TaskCard({ task, live, page }: { task: Task; live?: Activity; pa
               >
                 {showActivity ? 'Hide activity' : 'Show activity'}
               </Button>
+              {task.status === 'working' && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={watching}
+                  onClick={() => {
+                    if (!watching) captureAnalytics('task_action', { action: 'watch_browser' });
+                    setWatching(!watching);
+                  }}
+                >
+                  <Eye size={16} aria-hidden="true" />
+                  {watching ? 'Hide browser' : 'Watch browser'}
+                </Button>
+              )}
               <Button
                 variant="ghost"
                 size="sm"
@@ -355,6 +375,9 @@ export function TaskCard({ task, live, page }: { task: Task; live?: Activity; pa
               )}
             </div>
             {error && <Notice>{error}</Notice>}
+            {expanded && watching && task.status === 'working' && (
+              <BrowserWatch taskId={task.id} title={task.title} />
+            )}
             {showActivity && <TaskActivity id={task.id} />}
             {showCommands && <TaskCommands id={task.id} />}
             {task.status === 'done' && <ScheduleTask taskId={task.id} />}
@@ -376,7 +399,7 @@ export function TaskPage({ id, activity = [] }: { id: string; activity?: Activit
         Back to Scheduled
       </Button>
       {error && !task ? (
-        <LoadError what="this task" refreshing={refreshing} retry={refresh} />
+        <LoadError what="this task" error={error} refreshing={refreshing} retry={refresh} />
       ) : !task ? (
         <Pending label="Loading task…" />
       ) : (

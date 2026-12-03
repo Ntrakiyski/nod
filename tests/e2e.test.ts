@@ -457,9 +457,21 @@ test(
     await t.test('a bot starts tasks and schedules that report back to its own chat', async () => {
       await nod.send('task: compare bills', { botId: penny.id });
       await nod.settle();
-      assert.deepEqual(
-        await nod.query("SELECT bot_id,state FROM tasks WHERE title='compare bills'"),
-        [{ bot_id: penny.id, state: 'done' }],
+      const [savedTask] = await nod.query<{ id: string; bot_id: string; state: string }>(
+        "SELECT id,bot_id,state FROM tasks WHERE title='compare bills'",
+      );
+      assert.ok(savedTask);
+      assert.equal(savedTask.bot_id, penny.id);
+      assert.equal(savedTask.state, 'done');
+      const detail = await nod.api<{ task: { id: string; botId: string; messageId: string } }>(
+        'GET',
+        `/api/tasks/${savedTask.id}`,
+      );
+      assert.equal(detail.task.id, savedTask.id);
+      assert.equal(detail.task.botId, penny.id);
+      assert.ok((await chat(penny.id)).some((message) => message.id === detail.task.messageId));
+      assert.ok(
+        !(await nod.state()).messages.some((message) => message.id === detail.task.messageId),
       );
       await nod.send('schedule: water bill check', { botId: penny.id });
       await nod.until(
