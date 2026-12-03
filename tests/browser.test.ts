@@ -5865,6 +5865,18 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           'Expected a stream for the opened task.');
         assert.equal(watches[0].taskId, firstTaskId);
         assert.equal(watches[0].signal.aborted, false);
+        assert.equal(card().contains(browser(tasks[0].title)), false);
+        const panel = browser(tasks[0].title).closest('aside');
+        assert.ok(panel);
+        const resize = panel.querySelector('[role="separator"]');
+        const width = Number(resize.getAttribute('aria-valuenow'));
+        await act(async () => resize.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'ArrowLeft', bubbles: true,
+        })));
+        assert.ok(Number(resize.getAttribute('aria-valuenow')) > width);
+        assert.equal(watches.length, 1);
+        await act(async () => card().querySelector('[aria-label="Close task"]').click());
+        assert.ok(browser(tasks[0].title), 'Expected the sidebar to stay open when the card closes.');
 
         await act(async () => document.querySelector('nav a[href="/bot/' + secondBotId + '"]').click());
         assert.equal(window.location.pathname, '/bot/' + secondBotId);

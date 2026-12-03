@@ -6,7 +6,7 @@ import { errorMessage, post } from '../lib/api';
 import { formatDateTime, useDateFormat } from '../lib/date-format';
 import type { Activity, Task } from '../../shared/contracts';
 import { taskNext, taskNextLabels } from '../../shared/task-status';
-import { BrowserWatch } from './browser-watch';
+import { useTaskBrowser } from './browser-watch';
 import { LiveLine } from './live-line';
 import { MessageText } from './message';
 import { TaskActivity } from './task-activity';
@@ -262,11 +262,8 @@ export function TaskStackCard({
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState('');
   const [details, setDetails] = useState(false);
-  const [watching, setWatching] = useState(false);
-  const working = task.status === 'working';
-  useEffect(() => {
-    if (!working) setWatching(false);
-  }, [working]);
+  const browser = useTaskBrowser();
+  const watching = browser?.taskId === task.id;
   const steps = task.steps ?? [];
   const index = Math.min(task.stepIndex ?? 0, steps.length);
   const handoff = task.browserHandoff ? task.questionMessageId : null;
@@ -337,7 +334,6 @@ export function TaskStackCard({
       {(task.revision ?? 0) > (task.appliedRevision ?? 0) && (
         <p className="task-stack-now">Owner update queued</p>
       )}
-      {working && watching && <BrowserWatch taskId={task.id} title={task.title} />}
       {details && (
         <div id={`task-details-${task.id}`}>
           {task.doneWhen && (
@@ -378,13 +374,13 @@ export function TaskStackCard({
           >
             {details ? 'Less' : 'Details'}
           </button>
-          {working && (
+          {browser && task.status === 'working' && (
             <button
               type="button"
               aria-expanded={watching}
               onClick={() => {
                 if (!watching) captureAnalytics('task_action', { action: 'watch_browser' });
-                setWatching(!watching);
+                browser.toggle(task);
               }}
             >
               {watching ? 'Hide browser' : 'Watch browser'}

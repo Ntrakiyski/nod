@@ -2,6 +2,7 @@ type UiPreference =
   | 'nod.side-panel'
   | 'nod.chat-layout'
   | 'nod.artifact-width'
+  | 'nod.browser-watch-width'
   | 'nod.trace-open'
   | 'nod.trace-width'
   | `nod.feedback.discovery.${string}`

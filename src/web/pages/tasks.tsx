@@ -42,7 +42,7 @@ import { ScheduleRow } from './schedule';
 import { ScheduleIdeas } from '../components/schedule-ideas';
 import { TaskActivity } from '../components/task-activity';
 import { LiveLine } from '../components/live-line';
-import { BrowserWatch } from '../components/browser-watch';
+import { useTaskBrowser } from '../components/browser-watch';
 import { WorkModel } from '../components/model-choices';
 
 const icons = {
@@ -103,10 +103,8 @@ export function TaskCard({ task, live, page }: { task: Task; live?: Activity; pa
   const headingId = useId();
   const [expanded, setExpanded] = useState(Boolean(page));
   const [showActivity, setShowActivity] = useState(false);
-  const [watching, setWatching] = useState(false);
-  useEffect(() => {
-    if (task.status !== 'working') setWatching(false);
-  }, [task.status]);
+  const browser = useTaskBrowser();
+  const watching = browser?.taskId === task.id;
   const [showCommands, setShowCommands] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState('');
@@ -327,14 +325,14 @@ export function TaskCard({ task, live, page }: { task: Task; live?: Activity; pa
               >
                 {showActivity ? 'Hide activity' : 'Show activity'}
               </Button>
-              {task.status === 'working' && (
+              {browser && task.status === 'working' && (
                 <Button
                   variant="ghost"
                   size="sm"
                   aria-expanded={watching}
                   onClick={() => {
                     if (!watching) captureAnalytics('task_action', { action: 'watch_browser' });
-                    setWatching(!watching);
+                    browser.toggle(task);
                   }}
                 >
                   <Eye size={16} aria-hidden="true" />
@@ -375,9 +373,6 @@ export function TaskCard({ task, live, page }: { task: Task; live?: Activity; pa
               )}
             </div>
             {error && <Notice>{error}</Notice>}
-            {expanded && watching && task.status === 'working' && (
-              <BrowserWatch taskId={task.id} title={task.title} />
-            )}
             {showActivity && <TaskActivity id={task.id} />}
             {showCommands && <TaskCommands id={task.id} />}
             {task.status === 'done' && <ScheduleTask taskId={task.id} />}

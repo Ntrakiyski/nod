@@ -30,6 +30,7 @@ import { FeedbackDialog } from './components/feedback';
 import { createFeedbackCapture } from './lib/feedback-capture';
 import { navigate, replaceNavigation, sidebarItems, subscribeNavigation } from './lib/navigation';
 import { appPagePath, preparedWorkId, taskPageId } from '../shared/app-links';
+import { TaskBrowserArea } from './components/browser-watch';
 import { BrowserWindow } from './pages/browser';
 import { readUiPreference, writeUiPreference } from './lib/ui-preferences';
 import type { AccountPreferences, AccountUpdate, SessionResponse } from '../shared/account';
@@ -292,7 +293,7 @@ function Workspace({
           onNavigate={navigate}
         />
         <div className="workspace-frame">
-          <div className="workspace-body">
+          <TaskBrowserArea path={path} tasks={state?.tasks}>
             <main
               id="workspace"
               className={`main-workspace${inSettings ? ' main-settings' : ''}`}
@@ -398,7 +399,7 @@ function Workspace({
                 </div>
               )}
             </main>
-          </div>
+          </TaskBrowserArea>
         </div>
       </PanelProvider>
       <NewBotDialog bots={bots} onCreated={(bot) => navigate(botPath(bot.id))} />
