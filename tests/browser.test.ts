@@ -5739,6 +5739,150 @@ test('a checked browser step is described from its snapshot and runs only on tha
 });
 
 describe('interface components', { concurrency: interfaceLanes }, () => {
+  test('opening a task from its page watches only its bot’s task until the chat changes', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 30_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      import { registerHooks } from 'node:module';
+
+      registerHooks({
+        load(url, context, next) {
+          if (url.endsWith('.css')) return { format: 'module', source: '', shortCircuit: true };
+          return next(url, context);
+        },
+      });
+
+      const id = number => '00000000-0000-4000-8000-' + String(number).padStart(12, '0');
+      const [firstBotId, secondBotId, firstTaskId, secondTaskId] = [1, 2, 3, 4].map(id);
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid/tasks/' + firstTaskId, pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage,
+        IS_REACT_ACT_ENVIRONMENT: true,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'PopStateEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const rect = { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      dom.window.Range.prototype.getBoundingClientRect = () => rect;
+      dom.window.Range.prototype.getClientRects = () => [rect];
+      globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+      const sources = [];
+      globalThis.EventSource = class {
+        static CLOSED = 2;
+        readyState = 1;
+        constructor() { sources.push(this); }
+        close() { this.readyState = 2; }
+      };
+
+      const createdAt = '2026-12-01T10:00:00Z';
+      const bots = [[firstBotId, 'Scout'], [secondBotId, 'Ledger']].map(([id, name]) => ({
+        id, name, job: '', instructions: '', avatar: '', model: null, status: 'working',
+        createdAt, question: null, lastMessage: null, latestReply: null,
+      }));
+      const tasks = [[firstTaskId, 'Check opening hours'], [secondTaskId, 'Review statements']]
+        .map(([taskId, title], index) => ({
+          id: taskId, title, botId: bots[index].id, messageId: id(index + 5),
+          status: 'working', doneWhen: '', now: 'Browsing', result: '', question: null,
+          waitingFor: [], nextCheck: null, createdAt, updatedAt: createdAt, closedAt: null,
+        }));
+      const messages = tasks.map(task => ({
+        id: task.messageId, role: 'assistant', text: task.title, attachments: [],
+        botId: task.botId, createdAt, turnId: null,
+      }));
+      const state = {
+        threadId: id(7), bots, tasks, turns: [], activity: [], messages: [],
+        configuration: { llmReady: true },
+      };
+      const session = {
+        user: { id: 'synthetic-owner', name: 'Owner', email: null, avatarUrl: null },
+        settings: { theme: 'system', onboardingCompleted: true, usageData: false, traces: false },
+        capabilities: { developer: false, traces: false },
+      };
+      const watches = [];
+      globalThis.fetch = async (path, { signal } = {}) => {
+        if (path === '/api/session') return Response.json(session);
+        if (path === '/api/state') return Response.json(state);
+        if (path === '/api/tasks') return Response.json(tasks);
+        const task = tasks.find(task => path === '/api/tasks/' + task.id);
+        if (task) return Response.json({ task, events: [] });
+        const message = messages.find(message => path === '/api/bots/' + message.botId + '/messages');
+        if (message) return Response.json({ messages: [message], hasMore: false });
+        if (path.startsWith('/api/browser-watch/stream?')) {
+          const taskId = new URL(path, window.location.origin).searchParams.get('taskId');
+          watches.push({ taskId, signal });
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(4));
+              signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+            },
+          }));
+        }
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        return Response.json({}, { status: 404 });
+      };
+
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { sessionStore } = await import('./src/web/lib/session.ts');
+      const { App } = await import('./src/web/app.tsx');
+      await sessionStore.refresh();
+      const root = createRoot(document.getElementById('root'));
+      const settle = async (check, explanation) => {
+        for (let attempt = 0; attempt < 100 && !check(); attempt++)
+          await act(async () => new Promise(resolve => setTimeout(resolve, 10)));
+        assert.ok(check(), explanation);
+      };
+      const button = (text, scope = document) =>
+        [...scope.querySelectorAll('button')].find(item => item.textContent.trim() === text);
+      const card = () => document.querySelector('.task-stack-panel');
+      const browser = title => document.querySelector('[aria-label="Browser for ' + title + '"]');
+      try {
+        await act(async () => root.render(createElement(App, {
+          sessionState: { ...sessionStore.getSnapshot(), refresh: sessionStore.refresh, update: sessionStore.update },
+        })));
+        await settle(() => sources.length, 'Expected Nod to connect to app events.');
+        await act(async () => sources.at(-1).onopen());
+        await settle(() => button('Show in chat'), 'Expected the task page to load.');
+        await act(async () => button('Show in chat').click());
+        assert.equal(window.location.pathname, '/bot/' + firstBotId);
+        await settle(() => card()?.querySelector('h3')?.textContent === tasks[0].title,
+          'Expected the owning bot chat to open the linked task card.');
+
+        await act(async () => button('Watch browser', card()).click());
+        await settle(() => browser(tasks[0].title) && watches.length === 1,
+          'Expected a stream for the opened task.');
+        assert.equal(watches[0].taskId, firstTaskId);
+        assert.equal(watches[0].signal.aborted, false);
+
+        await act(async () => document.querySelector('nav a[href="/bot/' + secondBotId + '"]').click());
+        assert.equal(window.location.pathname, '/bot/' + secondBotId);
+        await settle(() => document.querySelector('[data-message-id="' + tasks[1].messageId + '"]'),
+          'Expected the second bot chat to load.');
+        assert.equal(watches[0].signal.aborted, true);
+        assert.equal(browser(tasks[0].title), null);
+        assert.equal(document.querySelector('[data-message-id="' + tasks[0].messageId + '"]'), null);
+        assert.deepEqual(watches.map(watch => watch.taskId), [firstTaskId]);
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
   test('browser handoff preserves platform editing chords, text input and paste', async () => {
     const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
       timeoutMs: 60_000,

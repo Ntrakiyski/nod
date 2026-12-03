@@ -1405,6 +1405,11 @@ test('localhost access requires the owner key and rejects foreign Host, Origin a
     const settingsPages = ['/settings', '/settings/models', '/settings/apps', '/settings/memory'];
     for (const path of settingsPages) app.get(path, async () => 'nod');
     app.get('/api/settings', async () => ({ private: true }));
+    const taskId = randomUUID();
+    const taskPage = '/tasks/' + taskId;
+    const taskApi = '/api/tasks/' + taskId;
+    app.get(taskPage, async () => 'nod');
+    app.get(taskApi, async () => ({ private: true }));
     const navigation = {
       host: 'localhost:4310',
       'sec-fetch-site': 'cross-site',
@@ -1419,6 +1424,22 @@ test('localhost access requires the owner key and rejects foreign Host, Origin a
         403,
       );
     }
+    assert.equal((await app.inject({ url: taskPage, headers: navigation })).statusCode, 200);
+    assert.equal(
+      (await app.inject({ url: taskPage, headers: { ...navigation, 'sec-fetch-mode': 'cors' } }))
+        .statusCode,
+      403,
+    );
+    assert.equal((await app.inject({ url: taskApi, headers: navigation })).statusCode, 401);
+    assert.equal(
+      (
+        await app.inject({
+          url: taskApi,
+          headers: { ...navigation, cookie: `nod-access-4310=${key}` },
+        })
+      ).statusCode,
+      403,
+    );
     for (const path of ['/settings/unknown', '/settings-typo'])
       assert.equal((await app.inject({ url: path, headers: navigation })).statusCode, 403);
     assert.equal((await app.inject({ url: '/api/settings', headers: navigation })).statusCode, 401);
