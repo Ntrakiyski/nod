@@ -1,4 +1,5 @@
 import type { ProviderUsageEvent } from './provider-usage.ts';
+import type { DecisionPurpose } from '../shared/decisions.ts';
 
 export interface DecisionQuestion {
   name: string;
@@ -16,6 +17,13 @@ export type ModelReview = (
   question?: DecisionQuestion,
   responseSchema?: Record<string, unknown>,
 ) => Promise<unknown>;
+
+export interface DecisionReview {
+  review: ModelReview;
+  decisions?: DecisionModel;
+}
+
+export type DecisionResolver = (purpose: DecisionPurpose) => Promise<DecisionReview | undefined>;
 
 export interface DecisionRequest {
   instructions: string;

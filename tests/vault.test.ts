@@ -31,6 +31,42 @@ import type { CardEntry } from '../src/ports/computer.ts';
 import { withFailureLog } from '../src/server/failure-log.ts';
 import { cancelTurnOperations } from '../src/server/turn-cancellation.ts';
 import { afterCommit } from '../src/server/transaction.ts';
+import { PolicyError } from '../src/server/policies.ts';
+import { createVaultAccess } from '../src/server/vault-access.ts';
+
+test('sign-in policy denials and fresh asks precede completed Vault consent lookup and trust review', async () => {
+  let effect: 'deny' | 'ask' = 'deny';
+  const pool = {
+    query: async (sql: string) => {
+      assert.match(sql, /CREATE TABLE IF NOT EXISTS vault_activity/);
+      return { rows: [] };
+    },
+  } as unknown as pg.Pool;
+  const access = await createVaultAccess(pool, {
+    ownerId: 'synthetic-owner',
+    policy: async (_turn, action, args) => {
+      assert.equal(action, 'NOD_sign_in');
+      assert.deepEqual(args, { website: 'https://example.com' });
+      return { effect };
+    },
+    check: async () => assert.fail('A denied sign-in never reaches model review.'),
+  });
+  await assert.rejects(
+    access.authorize(
+      { threadId: 'synthetic-thread', turnId: 'synthetic-turn' },
+      { origin: 'https://example.com', kind: 'sign_in' },
+    ),
+    (error) => error instanceof PolicyError && error.notRun,
+  );
+  effect = 'ask';
+  await assert.rejects(
+    access.authorize(
+      { threadId: 'synthetic-thread', turnId: 'synthetic-turn' },
+      { origin: 'https://example.com', kind: 'sign_in' },
+    ),
+    (error) => error instanceof PolicyError && error.notRun,
+  );
+});
 
 async function seedTurns(pool: pg.Pool) {
   await pool.query(
@@ -78,7 +114,7 @@ async function seedTurns(pool: pg.Pool) {
   return { turn, archive, wait, resume };
 }
 
-async function vaultFixture() {
+async function vaultFixture(policy?: Parameters<typeof createVault>[1]['policy']) {
   const schema = `test_vault_${randomUUID().replaceAll('-', '')}`;
   const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
   await admin.query(`CREATE SCHEMA ${schema}`);
@@ -95,6 +131,7 @@ async function vaultFixture() {
     url: 'https://example.com/login',
   });
   let cancelAtCommit: string | undefined;
+  let beforeEntry: (() => void) | undefined;
   let absent: string | undefined;
   const database = new Proxy(pool, {
     get(target, member) {
@@ -106,6 +143,11 @@ async function vaultFixture() {
               if (key === 'query')
                 return async (...args: Parameters<typeof client.query>) => {
                   const value = await client.query(...args);
+                  if (args[0] === 'COMMIT' && beforeEntry) {
+                    const change = beforeEntry;
+                    beforeEntry = undefined;
+                    change();
+                  }
                   if (args[0] === 'COMMIT' && cancelAtCommit) {
                     const turnId = cancelAtCommit;
                     cancelAtCommit = undefined;
@@ -124,6 +166,7 @@ async function vaultFixture() {
     },
   });
   const vault = await createVault(database, {
+    policy,
     keyStore: { id: 'fixture', configured: true, getKey: async () => randomBytes(32) },
     page: async (_id, step) => ({
       ...(await inspecting()),
@@ -140,6 +183,9 @@ async function vaultFixture() {
     app,
     vault,
     calls,
+    changeBeforeEntry(change: () => void) {
+      beforeEntry = change;
+    },
     cancelBeforeEntry(turnId: string) {
       cancelAtCommit = turnId;
     },
@@ -154,6 +200,59 @@ async function vaultFixture() {
     },
   };
 }
+
+test(
+  'sign-in policies refuse saved credentials before use and recheck after the private claim',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async () => {
+    let blocked = true;
+    const refusal = new PolicyError('Synthetic sign-in policy requires fresh confirmation.');
+    const checked: Array<{ action: string; args: Record<string, unknown> }> = [];
+    const f = await vaultFixture(async (_turn, action, args) => {
+      checked.push(structuredClone({ action, args }));
+      if (blocked) throw refusal;
+    });
+    try {
+      const entry = await f.vault.saveLogin({
+        label: 'Example',
+        origin: 'https://example.com',
+        username: 'synthetic@example.com',
+        password: 'fixture-secret',
+      });
+      const turn = await f.turn();
+      const request = {
+        origin: 'https://example.com',
+        usernameSelector: '#username',
+        passwordSelector: '#password',
+      };
+      await assert.rejects(
+        f.vault.fill(turn, 'local-development', entry.id, request),
+        (error) => error === refusal && refusal.notRun,
+      );
+      assert.equal((await f.pool.query('SELECT 1 FROM vault_uses')).rowCount, 0);
+      blocked = false;
+      f.changeBeforeEntry(() => {
+        blocked = true;
+      });
+      await assert.rejects(
+        f.vault.fill(turn, 'local-development', entry.id, request),
+        (error) => error === refusal && refusal.notRun,
+      );
+      assert.equal(f.calls.injected, 0);
+      assert.equal(checked.length, 4);
+      assert.deepEqual((await f.pool.query('SELECT status FROM vault_uses')).rows, [
+        { status: 'not_entered' },
+      ]);
+      for (const check of checked)
+        assert.deepEqual(check, {
+          action: 'NOD_sign_in',
+          args: { website: request.origin, kind: 'sign_in', itemId: entry.id },
+        });
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 test(
   'a saved login stopped before entry enters nothing and stays not entered',
@@ -255,7 +354,10 @@ test(
           return typeof value === 'function' ? value.bind(target) : value;
         },
       });
-      const uses = await createVaultUses(pool, 'local-development');
+      const secureEntries: string[] = [];
+      const uses = await createVaultUses(pool, 'local-development', (event) => {
+        if (event.event === 'secure_entry_changed') secureEntries.push(event.properties.status);
+      });
       const turn = await f.turn();
       const use = {
         id: randomUUID(),
@@ -320,6 +422,46 @@ test(
       const record = (event: string, error: unknown, context?: Record<string, unknown>) => {
         failures.push({ event, error, context });
       };
+      const policyRefusal = new PolicyError('Synthetic policy denied private entry.');
+      const deniedBeforeClaim = { ...use, id: randomUUID() };
+      await withFailureLog(record, async () => {
+        await assert.rejects(
+          uses.run(deniedBeforeClaim, {
+            beforeEntry: async () => {
+              throw policyRefusal;
+            },
+            perform: operation.perform,
+          }),
+          (error) => error === policyRefusal && policyRefusal.notRun,
+        );
+      });
+      assert.equal(
+        (await f.pool.query('SELECT 1 FROM vault_uses WHERE id=$1', [deniedBeforeClaim.id]))
+          .rowCount,
+        0,
+      );
+      const deniedAfterClaim = { ...use, id: randomUUID() };
+      let guarded = false;
+      await withFailureLog(record, async () => {
+        await assert.rejects(
+          uses.run(deniedAfterClaim, {
+            beforeEntry: async () => {
+              if (guarded) throw policyRefusal;
+              guarded = true;
+            },
+            perform: operation.perform,
+          }),
+          (error) => error === policyRefusal && policyRefusal.notRun,
+        );
+      });
+      assert.equal(entries, 0);
+      assert.equal(
+        (await f.pool.query('SELECT status FROM vault_uses WHERE id=$1', [deniedAfterClaim.id]))
+          .rows[0].status,
+        'not_entered',
+      );
+      assert.equal(secureEntries.at(-1), 'failed');
+      assert.equal(failures.length, 0);
       loseCommit = true;
       await withFailureLog(record, async () => {
         await assert.rejects(uses.run(use, operation), uncertain);
@@ -429,6 +571,36 @@ test(
           );
         });
       }
+      for (const source of ['guard', 'provider']) {
+        const marked = { ...use, id: randomUUID() };
+        let checked = false;
+        await withFailureLog(record, async () => {
+          await assert.rejects(
+            uses.run(marked, {
+              beforeEntry: async () => {
+                if (source === 'guard' && checked) throw new Error('fixture-private-value');
+                checked = true;
+              },
+              perform: async () => {
+                throw new PolicyError('fixture-private-value');
+              },
+            }),
+            (error) => {
+              assert.ok(error instanceof VaultUseError);
+              assert.equal(error.statusCode, 502);
+              assert.equal(error.notEntered, false);
+              assert.equal('notRun' in error, false);
+              assert.equal(error.message.includes('fixture-private-value'), false);
+              return true;
+            },
+          );
+        });
+        assert.equal(
+          (await f.pool.query('SELECT status FROM vault_uses WHERE id=$1', [marked.id])).rows[0]
+            .status,
+          'uncertain',
+        );
+      }
       const stoppedPreparation = { ...use, id: randomUUID() };
       const beforePreparation = entries;
       await assert.rejects(
@@ -521,6 +693,8 @@ test(
           },
           { stage: 'entry', kind: 'password', cause: 'transport' },
           { stage: 'entry', kind: 'password', cause: 'transport' },
+          { stage: 'claim', kind: 'password', cause: 'operation' },
+          { stage: 'entry', kind: 'password', cause: 'operation' },
           { stage: 'completion', kind: 'password', cause: 'operation' },
           { stage: 'entry', kind: 'other', cause: 'browser' },
         ],
@@ -1254,10 +1428,24 @@ test(
       }> = [];
       let duringFill = async (_signal?: AbortSignal) => {};
       let stopBeforeEntry: string | undefined;
+      let policyBlocked = false;
+      let blockAfterCard = false;
+      const policyChecks: Array<{
+        action: string;
+        args: Record<string, unknown>;
+        confirmed: boolean;
+      }> = [];
+      const policyRefusal = new PolicyError('Synthetic payment policy denied this checkout.');
       const secureEntries: string[] = [];
-      const make = () =>
+      const make = (guarded = true) =>
         createPayments(pool, {
           ownerId: 'local-development',
+          policy: guarded
+            ? async (_turn, action, args, confirmed) => {
+                policyChecks.push(structuredClone({ action, args, confirmed }));
+                if (policyBlocked) throw policyRefusal;
+              }
+            : undefined,
           analytics: (event) => {
             if (event.event === 'secure_entry_changed') secureEntries.push(event.properties.status);
           },
@@ -1289,6 +1477,11 @@ test(
           cards: vault.paymentCards,
           card: async (id, version, client) => {
             const card = await vault.paymentCard(id, version, client);
+            if (blockAfterCard)
+              afterCommit(client, () => {
+                policyBlocked = true;
+                blockAfterCard = false;
+              });
             if (stopBeforeEntry && client) {
               const turnId = stopBeforeEntry;
               stopBeforeEntry = undefined;
@@ -1345,10 +1538,52 @@ test(
         name: '@e3',
       };
       const order = { amount: '43.20', currency: 'eur', fields };
+      policyBlocked = true;
+      await assert.rejects(payments.request(turn, order), (error) => error === policyRefusal);
+      assert.equal(presentations.length, 0);
+      assert.equal((await pool.query('SELECT 1 FROM vault_payments')).rowCount, 0);
+      policyBlocked = false;
+      duringPresentation = async () => {
+        policyBlocked = true;
+      };
+      await assert.rejects(payments.request(turn, order), (error) => error === policyRefusal);
+      assert.equal((await pool.query('SELECT 1 FROM vault_payments')).rowCount, 0);
+      policyBlocked = false;
+      duringPresentation = async () => {};
+      const denied = await payments.request(turn, order);
+      policyBlocked = true;
+      assert.deepEqual(
+        await payments.submitCode(turn.turnId, '737', denied.url.split('/').at(-1)!),
+        { status: 'unavailable', notRun: true, notEntered: true, error: policyRefusal.message },
+      );
+      policyBlocked = false;
+      const changed = await payments.request(turn, order);
+      blockAfterCard = true;
+      assert.deepEqual(
+        await payments.submitCode(turn.turnId, '737', changed.url.split('/').at(-1)!),
+        { status: 'unavailable', notRun: true, notEntered: true, error: policyRefusal.message },
+      );
+      assert.equal(fills.length, 0);
+      assert.ok(policyChecks.some((check) => check.confirmed));
+      for (const check of policyChecks) {
+        assert.equal(check.action, 'NOD_payment');
+        assert.equal(check.args.website, 'https://shop.fixture.test');
+        assert.equal(check.args.amountMinor, 4320);
+        assert.equal(check.args.currency, 'EUR');
+        assert.doesNotMatch(
+          JSON.stringify(check.args),
+          /"737"|4242424242424242|Synthetic Cardholder/,
+        );
+      }
+      policyBlocked = false;
+      secureEntries.length = 0;
       presentationFailure = true;
       await assert.rejects(payments.request(turn, order));
       presentationFailure = false;
-      assert.equal((await pool.query('SELECT id FROM vault_payments')).rowCount, 0);
+      assert.equal(
+        (await pool.query("SELECT id FROM vault_payments WHERE status='pending'")).rowCount,
+        0,
+      );
       assert.equal(fills.length, 0);
       presentedText = '   ';
       await assert.rejects(payments.request(turn, order));
@@ -1362,7 +1597,10 @@ test(
       await assert.rejects(payments.request(turn, order));
       duringPresentation = async () => {};
       await pool.query("UPDATE turns SET status='running' WHERE id=$1", [turn.turnId]);
-      assert.equal((await pool.query('SELECT id FROM vault_payments')).rowCount, 0);
+      assert.equal(
+        (await pool.query("SELECT id FROM vault_payments WHERE status='pending'")).rowCount,
+        0,
+      );
       assert.equal(fills.length, 0);
       const parallel = { threadId: turn.threadId, turnId: randomUUID() };
       await pool.query(
@@ -1806,6 +2044,29 @@ test(
       assert.equal(
         (await pool.query('SELECT 1 FROM vault_uses WHERE id=$1', [stoppedPayment])).rowCount,
         0,
+      );
+      const unguarded = await make(false);
+      const ordinary = await unguarded.request(parallel, { ...order, card: card.id });
+      const ordinaryId = ordinary.url.split('/').at(-1)!;
+      const beforeOrdinary = fills.length;
+      duringFill = async () => {
+        assert.equal(
+          (await unguarded.submitCode(parallel.turnId, '737', ordinaryId)).status,
+          'unavailable',
+        );
+      };
+      try {
+        assert.equal(
+          (await unguarded.submitCode(parallel.turnId, '737', ordinaryId)).status,
+          'submitted',
+        );
+      } finally {
+        duringFill = async () => {};
+      }
+      assert.equal(fills.length, beforeOrdinary + 1);
+      assert.equal(
+        (await unguarded.submitCode(parallel.turnId, '737', ordinaryId)).status,
+        'unavailable',
       );
       const deletedCardRequest = await payments.request(parallel, { ...order, card: card.id });
       const deletedCardStatus = `/api/payment-requests/${deletedCardRequest.url!.split('/').at(-1)}/status`;

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { DecisionModel, DecisionQuestion } from '../ports/decisions.ts';
 import type { ModelAccess } from '../ports/models.ts';
 import type { OpenAIRegion } from '../shared/models.ts';
+import type { DecisionPurpose } from '../shared/decisions.ts';
 import { openAIBaseUrl, openAIRequestError } from './openai/api.ts';
 import { nodFetch } from './attribution.ts';
 import { ModelServiceError } from './model-error.ts';
@@ -148,6 +149,7 @@ function select(
 }
 
 export function createDecisionModel(options: {
+  purpose?: DecisionPurpose;
   configured?: () => boolean;
   resolve(signal?: AbortSignal): Promise<DecisionConnection | undefined>;
   fetch?: typeof fetch;
@@ -392,12 +394,16 @@ export function createDecisionModel(options: {
           model,
           category: 'review',
           operation:
+            options.purpose ??
             {
               answer: 'approval_reply',
+              retiredReply: 'approval_reply',
+              repeatedAction: 'approval_reply',
               access: 'access',
               trust: 'trust',
               readOnly: 'read_only',
-            }[question.name] ?? 'trust',
+            }[question.name] ??
+            'trust',
           status,
           durationMs: Math.round(performance.now() - started),
           inputTokens: uncached,

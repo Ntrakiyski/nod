@@ -14,6 +14,7 @@ import { turnOrigin } from './approvals.ts';
 import { turnChainSql } from './turn-chain.ts';
 import { credentialOrigin, VaultError } from './vault.ts';
 import { shorten } from '../shared/text.ts';
+import { PolicyError } from './policies.ts';
 
 type Row = {
   id: string;
@@ -47,6 +48,11 @@ export async function createVaultAccess(
   pool: Pool,
   options: {
     ownerId: string;
+    policy?(
+      turn: TurnRef,
+      action: string,
+      args: Record<string, unknown>,
+    ): Promise<{ effect: 'allow' | 'ask' | 'deny' }>;
     check(
       turn: TurnRef,
       action: string,
@@ -154,20 +160,28 @@ export async function createVaultAccess(
     admit?: (asks: boolean, read?: boolean) => Promise<void>,
   ): Promise<VaultAccessVerdict> {
     const origin = credentialOrigin(target.origin);
-    const work = await turnOrigin(turn.turnId);
-    if (!work) throw new Error('This turn is no longer running.');
-    const chain = await root(turn);
     const args = {
       origin,
       kind: target.kind,
       ...(target.itemId ? { itemId: target.itemId } : {}),
     };
-    if (await confirmed(chain, args))
-      return { ok: true, reason: 'allowed', basis: { kind: 'approved' } };
-    const verdict = await options.check(turn, 'NOD_sign_in', {
+    const signIn = {
       website: origin,
       ...(target.account ? { account: target.account } : {}),
-    });
+    };
+    const policy = options.policy ? await options.policy(turn, 'NOD_sign_in', signIn) : undefined;
+    if (policy?.effect === 'deny')
+      throw new PolicyError('Sign-in is prohibited by your Policies settings.');
+    if (policy?.effect === 'ask')
+      throw new PolicyError(
+        'Your Policies require fresh confirmation bound to this exact credential-entry step. Saved Vault consent cannot authorize that entry, so no sign-in was attempted.',
+      );
+    const work = await turnOrigin(turn.turnId);
+    if (!work) throw new Error('This turn is no longer running.');
+    const chain = await root(turn);
+    if (await confirmed(chain, args))
+      return { ok: true, reason: 'allowed', basis: { kind: 'approved' } };
+    const verdict = await options.check(turn, 'NOD_sign_in', signIn);
     if (!verdict.confirm)
       return {
         ok: true,

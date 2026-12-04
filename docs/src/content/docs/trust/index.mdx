@@ -92,6 +92,8 @@ flowchart LR
 
 ## What Nod does in common cases
 
+These defaults remain subject to your [Policies](/trust/policies/). A denial stops the action, and a policy to ask requires exact confirmation.
+
 | You ask Nod to                                         | What happens                                                                                                                                                                                                                                                                        |
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Read your calendar or inbox                            | It runs.                                                                                                                                                                                                                                                                            |
@@ -111,6 +113,8 @@ Nod doesn't add its own confirmation on top of these checks, which ask you whene
 - **Usage** in the sidebar (⌘5 in the Mac app, Ctrl+5 in the Windows or Linux app) shows what Nod did and spent: app actions, sign-ins, card uses, questions and held attempts, with costs when pricing is available. For API models, the summary shows this month's spending and monthly limit; select a value to inspect or change it. With a subscription such as ChatGPT, it shows plan usage without costs or limit controls. Activities with an available chat message open that message; sign-ins and card uses open their saved Vault item when it is still available.
 - **Chat** is where you ask Nod to show or change [standing instructions](/trust/approvals/#standing-instructions), [rules](/trust/approvals/#your-rules) and [task check-ins](/use/spending/#task-check-ins).
 - **Vault** (⌘6 or Ctrl+6) lists your logins and cards. Edit or remove them there.
+- **Decisions** selects the evaluators for existing checks. See [Decision settings](/how-it-works/decisions/).
+- **Policies** sets deterministic global and per-bot restrictions without granting extra authority.
 - **Settings → Memory** shows what Nod remembers about you and where it learned it.
 
 ## In this section
@@ -119,6 +123,7 @@ Nod doesn't add its own confirmation on top of these checks, which ask you whene
 - [How Nod compares](/trust/compare/): Nod next to other assistants that act for you.
 - [Security review guide](/trust/security-review/): what a security team needs to assess Nod.
 - [Approvals and the trust check](/trust/approvals/): which app actions run directly and which wait for you.
+- [Policies](/trust/policies/): exact action restrictions for all work or one bot.
 - [Untrusted content](/trust/untrusted-content/): how Nod treats pages, emails and files that try to give it instructions.
 - [Vault and saved logins](/trust/vault/): add logins, sign in privately and review activity.
 - [Payments](/trust/payments/): approve one checkout with a saved card.

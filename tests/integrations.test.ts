@@ -101,6 +101,7 @@ import {
 } from '../src/shared/app-definitions.ts';
 import { appSchemaFiles } from '../scripts/app-schemas.ts';
 import { Compile } from 'typebox/compile';
+import { createPolicies, PolicyError } from '../src/server/policies.ts';
 
 test('app folders reject escaped paths, incomplete contracts, and unsupported server definitions', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'nod-app-profile-'));
@@ -1028,6 +1029,83 @@ test(
           );
         const status = async () =>
           (await discovered.list()).find((app) => app.connectionId === connectionId)?.status;
+        await t.test(
+          'Policies revoke a confirmed HTTP action while its OAuth token is refreshing',
+          async () => {
+            const ref = await integrationTurn(database.pool, ownerId);
+            const policies = await createPolicies({ pool: database.pool, ownerId });
+            const guarded = await createIntegrations(database.pool, {
+              ownerId,
+              provider,
+              discovered,
+              baseUrl: 'http://localhost:4310',
+              wake: async () => {},
+              policy: async (turn, action, args, dispatch, confirmed) => {
+                assert.ok(turn);
+                if (dispatch) await policies.assertDispatch(turn, action, args, confirmed);
+                else await policies.check(turn, action, args);
+              },
+            });
+            const args = { connectionId, pathId: access.id, method: 'GET', path: 'account' };
+            const before = reads;
+            let refreshed = 0;
+            failure = async () => {
+              refreshed++;
+              await policies.save({
+                revision: 0,
+                rules: [
+                  {
+                    id: randomUUID(),
+                    name: 'Synthetic revoked API access',
+                    effect: 'deny',
+                    enabled: true,
+                    match: { action: 'CONNECTED_HTTP' },
+                  },
+                ],
+              });
+              return Response.json({
+                access_token: token,
+                refresh_token: 'synthetic-oauth-refresh-token',
+                token_type: 'Bearer',
+                expires_in: 3600,
+              });
+            };
+            await expire();
+            await assert.rejects(
+              guarded.executeApproved(
+                ownerId,
+                'CONNECTED_HTTP',
+                args,
+                ref,
+                undefined,
+                undefined,
+                undefined,
+                true,
+              ),
+              (error: Error & { notRun?: boolean }) => {
+                assert.equal(error.notRun, true);
+                assert.match(error.message, /Policies/);
+                return true;
+              },
+            );
+            assert.equal(refreshed, 1);
+            assert.equal(reads, before);
+            assert.equal(await status(), 'connected');
+            await policies.save({ ...(await policies.read()), rules: [] });
+            failure = undefined;
+            await guarded.executeApproved(
+              ownerId,
+              'CONNECTED_HTTP',
+              args,
+              ref,
+              undefined,
+              undefined,
+              undefined,
+              true,
+            );
+            assert.equal(reads, before + 1);
+          },
+        );
         for (const [fail, reason] of [
           [
             () => {
@@ -5789,6 +5867,7 @@ async function appsFixture(
       | 'admission'
       | 'analytics'
       | 'paused'
+      | 'policy'
     >
   > = {},
 ) {
@@ -15939,6 +16018,116 @@ test(
     assert.equal(retried.statusCode, 200, retried.body);
     assert.equal(sessions, beforeFailure + 2);
     assert.equal(await pending(), 1);
+  },
+);
+
+test(
+  'Policies deny before provider sessions and revoke confirmed actions during session acquisition',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const ownerId = 'local-development';
+    let policies: Awaited<ReturnType<typeof createPolicies>>;
+    const checks: Array<{ dispatch: boolean; confirmed: boolean }> = [];
+    const f = await appsFixture(
+      t,
+      {},
+      {
+        policy: async (turn, action, args, dispatch, confirmed = false) => {
+          assert.ok(turn);
+          checks.push({ dispatch, confirmed });
+          if (dispatch) await policies.assertDispatch(turn, action, args, confirmed);
+          else await policies.check(turn, action, args);
+        },
+      },
+    );
+    const account = await f.connect('gmail');
+    const turn = await integrationTurn(f.pool, ownerId);
+    policies = await createPolicies({ pool: f.pool, ownerId });
+    const action = 'GMAIL_SEND_EMAIL';
+    const args = {
+      connectionId: account.connectionId,
+      recipient_email: 'synthetic@example.test',
+      body: 'Synthetic dispatch',
+    };
+    const id = randomUUID();
+    const set = async (effect: 'allow' | 'ask' | 'deny') =>
+      policies.save({
+        ...(await policies.read()),
+        rules: [
+          {
+            id,
+            name: 'Synthetic integration restriction',
+            effect,
+            enabled: true,
+            match: { action },
+          },
+        ],
+      });
+    await set('deny');
+    const sessions = f.sessions.length;
+    await assert.rejects(f.service.execute(ownerId, action, args, turn), PolicyError);
+    await assert.rejects(f.service.executeApproved(ownerId, action, args, turn), PolicyError);
+    assert.equal(f.sessions.length, sessions);
+    assert.equal(f.executed.length, 0);
+    await set('ask');
+    await assert.rejects(f.service.executeApproved(ownerId, action, args, turn), PolicyError);
+    assert.equal(f.sessions.length, sessions);
+    assert.equal(f.executed.length, 0);
+    await f.service.executeApproved(
+      ownerId,
+      action,
+      args,
+      turn,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
+    assert.equal(f.executed.length, 1);
+    assert.deepEqual(f.executed[0].args, {
+      recipient_email: args.recipient_email,
+      body: args.body,
+    });
+    assert.ok(checks.some((check) => !check.dispatch));
+    assert.ok(checks.some((check) => check.dispatch && check.confirmed));
+    const createSession = f.provider.createSession;
+    for (const effect of ['ask', 'deny'] as const) {
+      await set('allow');
+      f.provider.createSession = async (...input) => {
+        const session = await createSession(...input);
+        await set(effect);
+        return session;
+      };
+      const before = f.sessions.length;
+      await assert.rejects(
+        f.service.executeApproved(
+          ownerId,
+          action,
+          args,
+          turn,
+          undefined,
+          undefined,
+          undefined,
+          effect === 'deny',
+        ),
+        (error: Error & { notRun?: boolean }) => {
+          assert.equal(error.notRun, true);
+          assert.match(error.message, /Policies/);
+          return true;
+        },
+      );
+      assert.equal(f.sessions.length, before + 1);
+      assert.equal(f.executed.length, 1);
+    }
+    f.provider.createSession = createSession;
+    await set('deny');
+    const before = f.sessions.length;
+    await assert.rejects(
+      f.service.executeApproved(ownerId, action, args, turn, undefined, undefined, undefined, true),
+      PolicyError,
+    );
+    assert.equal(f.sessions.length, before);
+    assert.equal(f.executed.length, 1);
   },
 );
 

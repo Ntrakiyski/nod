@@ -2,6 +2,7 @@ import { logFailure } from './failure-log.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
+import type { DecisionPurpose } from '../shared/decisions.ts';
 import { z } from 'zod';
 import type { Nodes } from 'mdast';
 import { unified } from 'unified';
@@ -600,7 +601,7 @@ export function createLedger({
     };
   }
 
-  function curator(base: MemoryCurator): MemoryCurator {
+  function curator(base: MemoryCurator, purpose?: DecisionPurpose): MemoryCurator {
     return {
       ...base,
       get configured() {
@@ -635,6 +636,7 @@ export function createLedger({
               status: 'succeeded',
               durationMs: 0,
               ...value,
+              ...(purpose ? { operation: purpose } : {}),
             };
             record(usage);
             activeExecution.getStore()?.onEvent({ type: 'provider_usage', usage });
@@ -647,7 +649,7 @@ export function createLedger({
     };
   }
 
-  function decisions(base: DecisionModel): DecisionModel {
+  function decisions(base: DecisionModel, purpose?: DecisionPurpose): DecisionModel {
     async function run(
       work: (report: (usage: ProviderUsageEvent) => void) => Promise<unknown>,
       signal?: AbortSignal,
@@ -657,6 +659,7 @@ export function createLedger({
       if (await limitReached()) throw new Error(spendingLimitReached);
       try {
         return await work((usage) => {
+          if (purpose) usage = { ...usage, operation: purpose };
           record(usage);
           activeExecution.getStore()?.onEvent({ type: 'provider_usage', usage });
           report?.(usage);
@@ -673,7 +676,7 @@ export function createLedger({
         ? {
             async select(signal?: AbortSignal) {
               const selected = await base.select!(signal);
-              return selected && decisions(selected);
+              return selected && decisions(selected, purpose);
             },
           }
         : {}),

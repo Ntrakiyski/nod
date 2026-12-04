@@ -93,6 +93,12 @@ export async function createPayments(
   options: {
     ownerId: string;
     analytics?: CaptureAnalytics;
+    policy?(
+      turn: TurnRef,
+      action: string,
+      args: Record<string, unknown>,
+      confirmed: boolean,
+    ): Promise<void>;
     uses: Awaited<ReturnType<typeof createVaultUses>>;
     present(
       turn: TurnRef,
@@ -156,6 +162,28 @@ export async function createPayments(
 
   const record = options.record;
 
+  function policyArgs(row: Row) {
+    return {
+      website: row.origin,
+      origin: row.origin,
+      amountMinor: Number(row.amount_minor),
+      currency: row.currency,
+      cardId: row.card_id,
+      fields: structuredClone(row.fields),
+      destinations: [...new Set(Object.values(row.destinations))],
+      ...(row.submit_selector ? { submitSelector: row.submit_selector } : {}),
+    };
+  }
+
+  async function policy(row: Row, confirmed: boolean) {
+    await options.policy?.(
+      { threadId: row.thread_id, turnId: row.turn_id },
+      'NOD_payment',
+      policyArgs(row),
+      confirmed,
+    );
+  }
+
   async function choose(hint?: string) {
     const cards = await options.cards();
     if (!cards.length)
@@ -191,6 +219,7 @@ export async function createPayments(
         payment: spent(row),
       },
       {
+        beforeEntry: options.policy ? () => policy(row, true) : undefined,
         prepare: async (client) => {
           await lockKey(client, `thread:${ownerId}`);
           const active = await client.query(
@@ -257,6 +286,7 @@ export async function createPayments(
   }
 
   async function fail(row: Row, error: unknown) {
+    if (error instanceof Error && 'notRun' in error && error.notRun === true) return error.message;
     if (error instanceof VaultUseError && error.notEntered) return error.message;
     if (!(error instanceof VaultUseError) || error.statusCode !== 502)
       return 'This payment request is no longer open. Check the order or payment state before a new attempt.';
@@ -299,7 +329,6 @@ export async function createPayments(
     const card = await choose(parsed.card);
     const { document, destinations } = await options.destinations(browserOf(turn), parsed.fields);
     for (const destination of Object.values(destinations)) credentialOrigin(destination);
-    const image = await options.capture(browserOf(turn));
     const row: Row = {
       id: randomUUID(),
       thread_id: turn.threadId,
@@ -315,6 +344,8 @@ export async function createPayments(
       destinations,
       submit_selector: parsed.submitSelector ?? null,
     };
+    if (options.policy) await policy(row, false);
+    const image = await options.capture(browserOf(turn));
     const details = {
       kind: 'payment',
       origin,
@@ -336,6 +367,7 @@ export async function createPayments(
       !/[\p{L}\p{N}]/u.test(action)
     )
       throw new PaymentError('The payment model did not produce a valid action.');
+    if (options.policy) await policy(row, false);
     const closed = await uses.transaction(async (client) => {
       const active = await client.query(
         `SELECT 1 FROM turns u JOIN threads th ON th.id=u.thread_id AND th.owner_id=u.owner_id
@@ -404,6 +436,13 @@ export async function createPayments(
     try {
       await enter(row, card, code);
     } catch (error) {
+      if (error instanceof Error && 'notRun' in error && error.notRun === true)
+        return {
+          status: 'unavailable' as const,
+          notRun: true,
+          notEntered: true,
+          error: error.message,
+        };
       if (error instanceof VaultUseError && error.statusCode === 502)
         await options.resume(row.turn_id, await fail(row, error));
       return {
@@ -485,7 +524,12 @@ export async function createPayments(
           const message = await fail(row, error);
           if (error instanceof VaultUseError && error.statusCode === 502)
             await options.resume(row.turn_id, message);
-          return reply.code(409).send({ error: message });
+          return reply.code(409).send({
+            error: message,
+            ...(error instanceof Error && 'notRun' in error && error.notRun === true
+              ? { notRun: true, notEntered: true }
+              : {}),
+          });
         }
       },
     );

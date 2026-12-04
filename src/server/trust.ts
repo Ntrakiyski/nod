@@ -1,6 +1,11 @@
 import { logFailure } from './failure-log.ts';
 import type { Pool } from 'pg';
-import type { DecisionModel, DecisionQuestion, ModelReview } from '../ports/decisions.ts';
+import type {
+  DecisionModel,
+  DecisionQuestion,
+  DecisionResolver,
+  ModelReview,
+} from '../ports/decisions.ts';
 import { withTurnLock, type TurnRef } from './thread.ts';
 import { turnOrigin, type ApprovalRepeat } from './approvals.ts';
 import {
@@ -23,6 +28,7 @@ import {
 } from './owner-instructions.ts';
 
 import { createTrustReview } from './trust-review.ts';
+import { PolicyError, type createPolicies } from './policies.ts';
 
 export type TrustReason = 'background' | 'schedule' | 'unrequested' | 'rule';
 
@@ -50,6 +56,8 @@ export function createTrust(options: {
   ownerId: string;
   review: ModelReview;
   decisions?: DecisionModel;
+  resolve?: DecisionResolver;
+  policies?: Pick<Awaited<ReturnType<typeof createPolicies>>, 'check' | 'global'>;
 }) {
   const { pool, ownerId } = options;
   const review = createTrustReview(options);
@@ -81,6 +89,14 @@ export function createTrust(options: {
     signal?.throwIfAborted();
     const origin = await turnOrigin(turn.turnId);
     if (!origin) throw new Error('This turn is no longer running.');
+    const restriction = await options.policies?.check(turn, action, args);
+    if (
+      restriction?.effect === 'ask' &&
+      (['schedule', 'event'].includes(origin.source) || origin.scheduledResume)
+    )
+      throw new PolicyError(
+        'Your Policies require confirmation for this action, so unattended work did not run it.',
+      );
     const instruction = origin.scheduleInstruction;
     const context = async () => {
       if (origin.source === 'schedule') validateScheduledInstructions(instruction);
@@ -235,15 +251,16 @@ export function createTrust(options: {
       ...(rules || 'currentRules' in args ? [rulesInstructions] : []),
     ].join('\n');
     let failed = false;
-    const answer = replacementNeedsApproval
-      ? { run: false }
-      : await review(instructions, input, signal, undefined, trustResponseSchema(sources)).catch(
-          (error: unknown) => {
-            failed = true;
-            if (!signal?.aborted) logFailure('trust_check_failed', error);
-            return undefined;
-          },
-        );
+    const answer =
+      replacementNeedsApproval || restriction?.effect === 'ask'
+        ? { run: false }
+        : await review(instructions, input, signal, undefined, trustResponseSchema(sources)).catch(
+            (error: unknown) => {
+              failed = true;
+              if (!signal?.aborted) logFailure('trust_check_failed', error);
+              return undefined;
+            },
+          );
     signal?.throwIfAborted();
     unchanged();
     const evaluated = evaluateTrustBasis(
@@ -254,7 +271,13 @@ export function createTrust(options: {
       },
       { replacesInstruction },
     );
-    const basis = evaluated.basis;
+    const latestRestriction = await options.policies?.check(turn, action, args);
+    const forced = restriction?.effect === 'ask' || latestRestriction?.effect === 'ask';
+    if (forced && (['schedule', 'event'].includes(origin.source) || origin.scheduledResume))
+      throw new PolicyError(
+        'Your Policies require confirmation for this action, so unattended work did not run it.',
+      );
+    const basis = forced ? undefined : evaluated.basis;
     const instructionChange = change
       ? {
           instructionChange: structuredClone({
@@ -276,12 +299,12 @@ export function createTrust(options: {
         }
       : {};
     const verdict = (answer as { run?: unknown } | undefined)?.run;
-    if (!basis && !failed && verdict !== false)
+    if (!basis && !forced && !failed && verdict !== false)
       logFailure('trust_check_unusable', {
         name: 'TrustCheckUnusable',
         code:
           verdict === true
-            ? evaluated.reason
+            ? 'reason' in evaluated && evaluated.reason
               ? `basis_rejected:${evaluated.reason}`
               : 'basis_rejected'
             : 'no_answer',
@@ -314,7 +337,7 @@ export function createTrust(options: {
       ...revision,
       ...instructionChange,
       reason:
-        rules && (answer as { rule?: unknown } | undefined)?.rule === true
+        forced || (rules && (answer as { rule?: unknown } | undefined)?.rule === true)
           ? 'rule'
           : origin.source === 'event'
             ? 'background'
@@ -337,6 +360,8 @@ export function createTrust(options: {
     signal: AbortSignal,
   ) {
     signal.throwIfAborted();
+    if (options.policies && (await options.policies.global(action, args)).effect !== 'allow')
+      return false;
     const currentRules = async () =>
       (
         await pool.query<{ rules: string }>('SELECT rules FROM preferences WHERE owner_id=$1', [
@@ -365,6 +390,8 @@ export function createTrust(options: {
     }).catch(() => undefined);
     signal.throwIfAborted();
     if ((await currentRules()) !== rules) return false;
+    if (options.policies && (await options.policies.global(action, args)).effect !== 'allow')
+      return false;
     return (result as { readOnly?: unknown } | undefined)?.readOnly === true;
   }
 

@@ -192,6 +192,7 @@ export const approvalCases = inParts(
     const fallbackChecks: object[] = [];
     const smallReplies: object[] = [];
     const executedApps: string[] = [];
+    const appDispatches: Array<{ action: string; args: Record<string, unknown> }> = [];
     const draftReadArgs: Array<Record<string, unknown>> = [];
     const workspaceDispatches: string[] = [];
     let workspaceReview: ((input: object) => Promise<unknown>) | undefined;
@@ -756,6 +757,7 @@ export const approvalCases = inParts(
             const execute = session.execute.bind(session);
             session.execute = async (...input) => {
               executedApps.push(input[0]);
+              appDispatches.push({ action: input[0], args: structuredClone(input[1]) });
               if (input[0] === 'GMAIL_GET_DRAFT') draftReadArgs.push({ ...input[1] });
               if (appOutage) throw new Error('Synthetic provider outage.');
               if (calendarExecute && input[0].startsWith('GOOGLECALENDAR_'))
@@ -832,7 +834,7 @@ export const approvalCases = inParts(
       cookie: `${accessCookie(port)}=${await accessKey(dataRoot)}`,
     };
     const request = (
-      method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+      method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
       path: string,
       payload?: Record<string, unknown>,
     ) => application.app.inject({ method, url: path, headers, payload });
@@ -1686,6 +1688,126 @@ export const approvalCases = inParts(
           const again = await click(clickCard.id);
           assert.equal(again.statusCode, 409, again.body);
           assert.equal(sends(), 1);
+        },
+      );
+
+      await inPart(
+        'global Policies ask confirms exact app actions once and current deny blocks confirmed dispatch',
+        async (t) => {
+          const initial = await request('GET', '/api/policies');
+          assert.equal(initial.statusCode, 200, initial.body);
+          const policyId = randomUUID();
+          const set = async (effect: 'ask' | 'deny') => {
+            const current = await request('GET', '/api/policies');
+            assert.equal(current.statusCode, 200, current.body);
+            const saved = await request('PUT', '/api/policies', {
+              revision: current.json().revision,
+              rules: [
+                {
+                  id: policyId,
+                  name: 'Synthetic Gmail restriction',
+                  effect,
+                  enabled: true,
+                  match: { action: 'GMAIL_SEND_EMAIL' },
+                },
+              ],
+            });
+            assert.equal(saved.statusCode, 200, saved.body);
+          };
+          const workspaceFile = 'policy-confirmation-report.pdf';
+          const bytes = Buffer.from('%PDF-1.7 synthetic policy confirmation report');
+          workspaceFiles.set(workspaceFile, bytes);
+          const prompts: string[] = [];
+          t.after(async () => {
+            for (const text of prompts) {
+              asked.delete(text);
+              plans.delete(text);
+            }
+            workspaceFiles.delete(workspaceFile);
+            const current = await request('GET', '/api/policies');
+            const restored = await request('PUT', '/api/policies', {
+              revision: current.json().revision,
+              rules: initial.json().rules,
+            });
+            assert.equal(restored.statusCode, 200, restored.body);
+          });
+          for (const revoked of [false, true]) {
+            await set('ask');
+            const send = {
+              recipient_email: revoked
+                ? 'policy-denied@example.test'
+                : 'policy-confirmed@example.test',
+              subject: revoked
+                ? 'Synthetic revoked policy message'
+                : 'Synthetic confirmed policy message',
+              body: 'Synthetic exact policy-approved content.',
+              attachment: { workspaceFile, mimeType: 'application/pdf' },
+            };
+            const text = `Send ${send.subject} to ${send.recipient_email} with the synthetic report. ${randomUUID()}`;
+            prompts.push(text);
+            asked.add(text);
+            const beforeWrites = integrationFixture.writes.length;
+            const beforeDispatches = appDispatches.length;
+            const beforeUploads = uploadAttempts;
+            const held = await propose('GMAIL_SEND_EMAIL', send, 'apps', text);
+            const cards = await approvalsFor(held);
+            assert.equal(cards.length, 1);
+            const [card] = cards;
+            assert.equal(card.status, 'pending');
+            assert.equal(card.action, 'GMAIL_SEND_EMAIL');
+            assert.ok(card.args.connectionId);
+            assert.deepEqual(card.args, {
+              ...send,
+              connectionId: card.args.connectionId,
+              attachment: {
+                ...send.attachment,
+                size: bytes.byteLength,
+                sha256: createHash('sha256').update(bytes).digest('hex'),
+              },
+            });
+            const question = await confirmationFor(card);
+            assert.ok(question.includes(send.recipient_email));
+            assert.ok(question.includes(send.subject));
+            assert.equal(integrationFixture.writes.length, beforeWrites);
+            assert.equal(appDispatches.length, beforeDispatches);
+            assert.equal(uploadAttempts, beforeUploads);
+            if (revoked) await set('deny');
+            const answer = {
+              text: 'Yes',
+              replyToMessageId: card.confirmation_message_id,
+              clientMessageId: randomUUID(),
+            };
+            const confirmed = await request('POST', '/api/messages', answer);
+            assert.equal(confirmed.statusCode, 200, confirmed.body);
+            await waitFor(confirmed.json().turnId, 'succeeded');
+            const [finished] = await approvalsFor(held);
+            assert.equal(finished.execution_turn_id, confirmed.json().turnId);
+            assert.equal(finished.status, revoked ? 'expired' : 'completed');
+            assert.deepEqual(finished.args, card.args);
+            assert.equal(integrationFixture.writes.length, beforeWrites + Number(!revoked));
+            assert.equal(appDispatches.length, beforeDispatches + Number(!revoked));
+            assert.equal(uploadAttempts, beforeUploads + Number(!revoked));
+            if (revoked) assert.match(JSON.stringify(finished.result), /Policies/);
+            else {
+              const { attachment, ...dispatched } = appDispatches.at(-1)!.args;
+              assert.equal(appDispatches.at(-1)!.action, card.action);
+              assert.deepEqual(dispatched, {
+                recipient_email: send.recipient_email,
+                subject: send.subject,
+                body: send.body,
+              });
+              assert.equal(Object(attachment).name, workspaceFile);
+              assert.equal(Object(attachment).mimetype, send.attachment.mimeType);
+              assert.ok(Object(attachment).s3key);
+              assert.equal(uploads.at(-1), bytes.toString());
+            }
+            const replay = await request('POST', '/api/messages', answer);
+            assert.equal(replay.statusCode, 200, replay.body);
+            assert.equal(replay.json().turnId, confirmed.json().turnId);
+            assert.equal(integrationFixture.writes.length, beforeWrites + Number(!revoked));
+            assert.equal(appDispatches.length, beforeDispatches + Number(!revoked));
+            assert.equal(uploadAttempts, beforeUploads + Number(!revoked));
+          }
         },
       );
 

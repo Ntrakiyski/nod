@@ -331,7 +331,16 @@ function renderComputerTree(tree: Node | undefined, menuBar = false, mac = true)
 export function createComputerUse(
   pool: Pool,
   ownerId: string,
-  options: { desktop?: DesktopControl; platform?: string },
+  options: {
+    desktop?: DesktopControl;
+    platform?: string;
+    policy?(
+      turn: OwnedTurn,
+      action: string,
+      args: Record<string, unknown>,
+      confirmed?: boolean,
+    ): Promise<void>;
+  },
 ) {
   const { desktop, platform = process.platform } = options;
   const mac = platform === 'darwin';
@@ -647,6 +656,7 @@ export function createComputerUse(
     signal = signal ? AbortSignal.any([signal, access.signal]) : access.signal;
     const { root, keptOut } = await ready(turn);
     const input = validate(action, args);
+    if (options.policy && !needsCheck(action)) await options.policy(turn, action, input);
     if (action === 'COMPUTER_APPS') return input;
     if (action === 'COMPUTER_OPEN') {
       const app =
@@ -981,12 +991,15 @@ export function createComputerUse(
     action: Action,
     prepared: ComputerPrepared,
     signal?: AbortSignal,
+    confirmed = false,
   ) {
     signal = signal ? AbortSignal.any([signal, access.signal]) : access.signal;
+    if (options.policy) await options.policy(turn, action, checked(action, prepared), confirmed);
     const run = await plan(turn, action, prepared, signal).catch((error: Refusal) => {
       error.notRun = true;
       throw error;
     });
+    if (options.policy) await options.policy(turn, action, checked(action, prepared), confirmed);
     return run().catch((error: Refusal) => {
       if (beforeDelivery.test(error.message)) error.notRun = true;
       throw error;
@@ -997,6 +1010,7 @@ export function createComputerUse(
     if (!desktop) throw unavailable();
     await lineage(turn, database);
     const input = validate('COMPUTER_KEEP_OUT', { bundle: bundleId });
+    if (options.policy) await options.policy(turn, 'COMPUTER_KEEP_OUT', input);
     if (
       mac
         ? !/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(input.bundle!)

@@ -3,6 +3,7 @@ import type {
   DecisionRequest,
   DecisionSelection,
   ModelReview,
+  DecisionResolver,
 } from '../ports/decisions.ts';
 import { trustDecision, type TrustWords } from './trust-basis.ts';
 import { trustDimensions } from './trust-dimensions.ts';
@@ -22,9 +23,23 @@ function probability(answer: unknown) {
 export function createTrustReview(options: {
   review: ModelReview;
   decisions?: DecisionModel;
+  resolve?: DecisionResolver;
 }): ModelReview {
   return async (instructions, input, signal, question, responseSchema) => {
     signal?.throwIfAborted();
+    if (options.resolve) {
+      const purpose =
+        question?.name === 'readOnly'
+          ? 'read_only'
+          : question && ['answer', 'retiredReply', 'repeatedAction'].includes(question.name)
+            ? 'approval_reply'
+            : 'trust';
+      const selected = await options.resolve(purpose);
+      signal?.throwIfAborted();
+      return createTrustReview(
+        selected ?? { review: options.review, decisions: options.decisions },
+      )(instructions, input, signal, question, responseSchema);
+    }
     const llmQuestion =
       question && question.name !== 'readOnly'
         ? {

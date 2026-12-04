@@ -1,6 +1,8 @@
 {
   "/": "Chat",
   "/tasks": "Scheduled",
+  "/decisions": "Decisions",
+  "/policies": "Policies",
   "/apps": "Apps",
   "/channels": "Channels",
   "/usage": "Usage",

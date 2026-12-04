@@ -43,7 +43,7 @@ import {
   DaemonTransportError,
   existingDaemonCommand,
 } from '../src/providers/agent-browser/screens.ts';
-import { RuntimeTimeLimitError, runProcess } from '../src/providers/process.ts';
+import { RuntimeTimeLimitError, runProcess, serviceEnvironment } from '../src/providers/process.ts';
 import { containerBrowserOptions } from '../src/providers/container-browser/config.ts';
 import { openDevtools } from '../src/providers/agent-browser/devtools.ts';
 import { createBridgeComputer } from '../src/providers/container-browser/client.ts';
@@ -67,6 +67,123 @@ import { ownerBrowserCommand, stagedLoginBrowser } from './login-fixture.ts';
 import { fakeComputer, fakeWorkspace } from './runtime-fixtures.ts';
 import { accessCookie, accessKey } from '../src/server/access.ts';
 import { withFailureLog } from '../src/ports/failure-log.ts';
+import { createComputerUse } from '../src/server/computer-use.ts';
+import { PolicyError } from '../src/server/policies.ts';
+
+test('computer policies guard reads, focus and confirmed commits at actual dispatch', async () => {
+  const turn = { threadId: 'synthetic-thread', turnId: 'synthetic-turn' };
+  const pool = {
+    query: async (sql: string) => {
+      if (sql.includes('computer_use,computer_keep_out'))
+        return { rows: [{ computer_use: true, computer_keep_out: [] }] };
+      if (sql.includes('WITH RECURSIVE lineage'))
+        return {
+          rows: [
+            {
+              id: turn.turnId,
+              parent_turn_id: null,
+              source: 'user',
+              message_id: 'synthetic-message',
+              proactive: false,
+            },
+          ],
+        };
+      assert.fail(`Unexpected synthetic computer query: ${sql}`);
+    },
+  } as unknown as pg.Pool;
+  const calls: Array<{ op: string }> = [];
+  let blocked = true;
+  let blockOnSnapshot = false;
+  let requiresConfirmation = false;
+  const refusal = new PolicyError('Synthetic computer policy requires confirmation.');
+  const control = { role: 'textfield', name: 'Draft', value: '', ref_id: '@spolicy1:e1' };
+  const computer = createComputerUse(pool, 'synthetic-owner', {
+    platform: 'darwin',
+    policy: async (_turn, _action, _args, confirmed = false) => {
+      if (blocked || (requiresConfirmation && !confirmed)) throw refusal;
+    },
+    desktop: {
+      request: async (request) => {
+        calls.push(request);
+        if (request.op === 'apps')
+          return {
+            apps: [{ pid: 11, bundle: 'com.apple.TextEdit', name: 'TextEdit' }],
+          };
+        if (request.op === 'windows') return { windows: [{ id: 'w1', title: 'Draft' }] };
+        if (request.op === 'snapshot') {
+          if (blockOnSnapshot) blocked = true;
+          return { tree: control };
+        }
+        if (request.op === 'focus') return { done: true };
+        if (request.op === 'inspect')
+          return { context: 'Synthetic draft window', state: 'a'.repeat(64) };
+        if (request.op === 'press') return { done: true };
+        assert.fail(`Unexpected synthetic desktop operation: ${request.op}`);
+      },
+    },
+  });
+  for (const [action, args] of [
+    ['COMPUTER_APPS', {}],
+    ['COMPUTER_SNAPSHOT', { pid: 11 }],
+    ['COMPUTER_FIND', { pid: 11, text: 'Draft' }],
+    ['COMPUTER_SCREENSHOT', { pid: 11 }],
+    ['COMPUTER_FOCUS', { ref: control.ref_id }],
+  ] as const)
+    await assert.rejects(computer.prepare(turn, action, args), (error) => error === refusal);
+  assert.equal(calls.length, 0);
+  blocked = false;
+  await computer.execute(
+    turn,
+    'COMPUTER_OPEN',
+    await computer.prepare(turn, 'COMPUTER_OPEN', { bundle: 'com.apple.TextEdit' }),
+  );
+  await computer.execute(
+    turn,
+    'COMPUTER_SNAPSHOT',
+    await computer.prepare(turn, 'COMPUTER_SNAPSHOT', { pid: 11 }),
+  );
+  const focus = await computer.prepare(turn, 'COMPUTER_FOCUS', { ref: control.ref_id });
+  blocked = true;
+  const before = calls.length;
+  await assert.rejects(
+    computer.execute(turn, 'COMPUTER_FOCUS', focus),
+    (error) => error === refusal && refusal.notRun,
+  );
+  assert.equal(calls.length, before);
+  blocked = false;
+  blockOnSnapshot = true;
+  await assert.rejects(
+    computer.execute(turn, 'COMPUTER_FOCUS', focus),
+    (error) => error === refusal && refusal.notRun,
+  );
+  assert.equal(
+    calls.some((call) => call.op === 'focus'),
+    false,
+  );
+  blocked = false;
+  blockOnSnapshot = false;
+  requiresConfirmation = true;
+  const press = await computer.prepare(turn, 'COMPUTER_PRESS', { ref: control.ref_id });
+  const beforePress = calls.length;
+  await assert.rejects(
+    computer.execute(turn, 'COMPUTER_PRESS', press),
+    (error) => error === refusal && refusal.notRun,
+  );
+  assert.equal(calls.length, beforePress);
+  await computer.execute(turn, 'COMPUTER_PRESS', press, undefined, true);
+  assert.equal(calls.filter((call) => call.op === 'press').length, 1);
+  await assert.rejects(
+    computer.execute(turn, 'COMPUTER_PRESS', press),
+    (error) => error === refusal && refusal.notRun,
+  );
+  const changedPress = await computer.prepare(turn, 'COMPUTER_PRESS', { ref: control.ref_id });
+  blockOnSnapshot = true;
+  await assert.rejects(
+    computer.execute(turn, 'COMPUTER_PRESS', changedPress, undefined, true),
+    (error) => error === refusal && refusal.notRun,
+  );
+  assert.equal(calls.filter((call) => call.op === 'press').length, 1);
+});
 
 // Shared helpers
 
@@ -79,6 +196,148 @@ function deferred<T = void>() {
 }
 
 const interfaceLanes = Math.max(1, Math.min(3, Math.floor(availableParallelism() / 2)));
+
+test(
+  'assembled browser policies reject unknown tab destinations and injected read URLs before dispatch',
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 45_000 },
+  async (t) => {
+    const suffix = randomUUID().replaceAll('-', '').slice(0, 16);
+    const schema = `test_browser_policy_${suffix}`;
+    const bossSchema = `test_browser_policy_boss_${suffix}`;
+    const directory = await mkdtemp(join(tmpdir(), 'nod-browser-policy-'));
+    const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    t.after(async () => {
+      await admin.query(
+        `DROP SCHEMA IF EXISTS ${bossSchema} CASCADE; DROP SCHEMA IF EXISTS ${schema} CASCADE`,
+      );
+      await admin.end();
+      await rm(directory, { recursive: true, force: true });
+    });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 40_000,
+      env: {
+        ...serviceEnvironment(),
+        DOTENV_CONFIG_PATH: '/dev/null',
+        TEST_DATABASE_URL: process.env.TEST_DATABASE_URL,
+        NOD_TEST_POLICY_SCHEMA: schema,
+        NOD_TEST_POLICY_BOSS: bossSchema,
+        NOD_DATA_ROOT: directory,
+        NOD_ANALYTICS_ENABLED: 'false',
+      },
+      input: String.raw`
+        import assert from 'node:assert/strict';
+        import { randomUUID } from 'node:crypto';
+        import { setTimeout as delay } from 'node:timers/promises';
+        const url = new URL(process.env.TEST_DATABASE_URL);
+        url.searchParams.set('options', '-c search_path=' + process.env.NOD_TEST_POLICY_SCHEMA);
+        process.env.DATABASE_URL = url.href;
+        process.env.PGBOSS_SCHEMA = process.env.NOD_TEST_POLICY_BOSS;
+        globalThis.fetch = async () => { throw new Error('Outside services are unavailable in this test.'); };
+        const { createApplication } = await import('./src/server/composition.ts');
+        const { pool } = await import('./src/server/db.ts');
+        const { dataRoot, port, ownerId } = await import('./src/server/config.ts');
+        const { accessCookie, accessKey } = await import('./src/server/access.ts');
+        const { createIntegrationFixture } = await import('./scripts/e2e-fixtures.ts');
+        const { fakeComputer, fakeWorkspace } = await import('./tests/runtime-fixtures.ts');
+        const safe = 'https://safe.example.test/';
+        const restricted = 'https://restricted.example.test/private';
+        const calls = [];
+        let current = safe;
+        let probe;
+        let failure;
+        let completed = false;
+        const application = await createApplication({
+          analytics: { capture() {}, shutdown: async () => {} },
+          agent: {
+            open: async (options) => ({
+              resumed: false, abort() {}, dispose() {},
+              prompt: async () => {
+                try { await probe(options); } catch (error) { failure = error; }
+                completed = true;
+                options.onEvent({ type: 'final', text: 'Synthetic policy probe finished.' });
+              },
+            }),
+            dispose() {},
+          },
+          computer: fakeComputer({
+            act: async (_id, step) => {
+              calls.push(step.action);
+              if (step.action === 'open') current = step.url;
+              if (step.action === 'tab_switch') current = restricted;
+              return { url: current, text: current === restricted ? 'synthetic-restricted-output' : 'synthetic-safe-output' };
+            },
+            currentPage: async () => {
+              calls.push('currentPage');
+              return { url: current, origin: new URL(current).origin };
+            },
+          }),
+          workspace: fakeWorkspace(),
+          integrations: createIntegrationFixture('http://localhost:' + port).provider,
+          memoryCurator: { id: 'fixture', configured: false, curate: async () => undefined },
+          speech: { id: 'fixture', configured: false, synthesize: async () => { throw new Error('Unused synthetic speech.'); } },
+          keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 7) },
+          model: { provider: 'fixture', name: 'fixture', configured: true },
+        }, { channels: false, heartbeat: false });
+        try {
+          const headers = {
+            host: 'localhost:' + port,
+            origin: 'http://localhost:' + port,
+            cookie: accessCookie(port) + '=' + await accessKey(dataRoot),
+          };
+          const rule = { id: randomUUID(), name: 'Synthetic host restriction', enabled: true, effect: 'deny', match: { action: 'NOD_browser', host: 'restricted.example.test' } };
+          await pool.query('INSERT INTO policy_settings(owner_id,rules) VALUES($1,$2::jsonb)', ['synthetic-foreign-owner', JSON.stringify([rule])]);
+          const save = async (rules) => {
+            const existing = await application.app.inject({ url: '/api/policies', headers });
+            assert.equal(existing.statusCode, 200, existing.body);
+            const saved = await application.app.inject({ method: 'PUT', url: '/api/policies', headers, payload: { revision: existing.json().revision, rules } });
+            assert.equal(saved.statusCode, 200, saved.body);
+          };
+          probe = async (options) => {
+            const browser = options.tools.find(tool => tool.name === 'browser');
+            const run = options.tools.find(tool => tool.name === 'browser_run');
+            assert.ok(browser);
+            assert.ok(run);
+            await browser.execute({ action: 'open', url: safe });
+            const foreignOnly = await browser.execute({ action: 'tab_switch', tabId: 'restricted-tab' });
+            assert.ok(JSON.stringify(foreignOnly).includes('synthetic-restricted-output'));
+            assert.deepEqual(calls, ['open', 'tab_switch']);
+            await save([{ ...rule, enabled: false }]);
+            await browser.execute({ action: 'tab_switch', tabId: 'restricted-tab' });
+            assert.deepEqual(calls, ['open', 'tab_switch', 'tab_switch']);
+            await save([rule]);
+            const refuse = async (tool, args) => {
+              const before = calls.length;
+              await assert.rejects(tool.execute(args), /Policies/);
+              assert.equal(calls.length, before);
+            };
+            await refuse(browser, { action: 'snapshot', url: safe });
+            await browser.execute({ action: 'open', url: safe });
+            for (const action of ['tab_switch', 'tab_list', 'back', 'forward'])
+              await refuse(browser, { action, tabId: 'restricted-tab', url: safe });
+            await refuse(run, { code: 'return await page.tabSwitch("restricted-tab");' });
+            assert.deepEqual(calls, ['open', 'tab_switch', 'tab_switch', 'open']);
+            assert.equal(current, safe);
+          };
+          const submitted = await application.app.inject({ method: 'POST', url: '/api/messages', headers, payload: { text: 'Check the synthetic browser policy boundary.', clientMessageId: randomUUID() } });
+          assert.equal(submitted.statusCode, 200, submitted.body);
+          const turnId = submitted.json().turnId;
+          for (let attempt = 0; attempt < 600 && !completed; attempt++) {
+            const row = (await pool.query('SELECT status,error FROM turns WHERE id=$1', [turnId])).rows[0];
+            assert.notEqual(row?.status, 'failed', row?.error);
+            await delay(20);
+          }
+          assert.ok(completed, 'The assembled agent did not run the policy probe.');
+          if (failure) throw failure;
+        } finally {
+          await application.app.close();
+          await pool.end();
+        }
+      `,
+    });
+    assert.equal(result.exitCode, 0, `${result.stdout}\n${result.stderr}`);
+  },
+);
 
 // Core browser API: ownership and private-capture locks
 

@@ -43,6 +43,8 @@ Each bot writes only its own things and can read everyone's, Nod's included.
 
 Your app connections, Vault, rules and settings are shared. **Tool access** limits which connected tools each bot can use; allowed actions need the same [approvals](/trust/approvals/) as Nod.
 
+Open **Policies** to add deterministic restrictions for one bot or all work. Global and bot policies combine: a denial wins over a requirement to ask, and neither can be loosened by a bot's **Normal Trust** policy. Tool access remains an independent restriction. [Decisions](/how-it-works/decisions/) selects the owner-wide checkers, not a separate authority level for each bot.
+
 ## Change a bot
 
 Select the name at the top of a bot's chat to open its settings. You can change the avatar, name, model, objective, instructions and tool access. An avatar is an emoji, or an image you upload or generate. You can also ask Nod, for example "Rename Scout to Atlas" or "Tell Penny to keep answers short." A bot can change only its own settings, except tool access, which only you edit in settings. Use **Objective** for the outcome the bot should work toward and **Instructions** for how it should work. The bot copies the objective to its workspace team note when it updates the note. Other bots can read that note. Instructions guide a bot. Only that bot and Nod see them, and they never approve an action.

@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
+import { PolicyError } from './policies.ts';
 import {
   DiscoveredSignInRequired,
   type DiscoveredCatalog,
@@ -1691,6 +1692,7 @@ export async function createDiscoveredConnections(
     turn?: TurnRef,
     signal?: AbortSignal,
     expectedBinding?: string,
+    beforeDispatch?: () => Promise<void>,
   ) {
     const { row, call } = await selected(action, args).catch((cause: unknown) => {
       throw Object.assign(cause instanceof Error ? cause : new Error(String(cause)), {
@@ -1701,6 +1703,7 @@ export async function createDiscoveredConnections(
     const checkAccess = () =>
       toolAccess.assert(turn?.turnId, row.id, path.id, call.kind === 'mcp' ? call.tool : undefined);
     await checkAccess();
+    await beforeDispatch?.();
     let token: string | undefined;
     const secrets: string[] = [];
     const hide = (value: unknown) =>
@@ -1724,6 +1727,7 @@ export async function createDiscoveredConnections(
           await assertBinding(row, expectedBinding);
           await checkAccess();
           signal?.throwIfAborted();
+          await beforeDispatch?.();
           secrets.push(token);
           const environment =
             path.kind !== 'cli' || !path.env
@@ -1773,6 +1777,7 @@ export async function createDiscoveredConnections(
       if (
         !token ||
         cause instanceof BotToolAccessError ||
+        cause instanceof PolicyError ||
         cause instanceof DiscoveredConnectionError ||
         cause instanceof z.ZodError
       )

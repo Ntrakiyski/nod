@@ -57,7 +57,12 @@ import type { SpeechService } from './speech.ts';
 import type { GeneratedAudio } from '../ports/speech.ts';
 import type { PreviewImage } from '../ports/link-preview.ts';
 import type { Artifact, MessageReaction, SpeechReplyMode } from '../shared/contracts.ts';
-import type { BrowserStep, RuntimeContext, RuntimeResult } from '../ports/agent.ts';
+import type {
+  BrowserPolicyStep,
+  BrowserStep,
+  RuntimeContext,
+  RuntimeResult,
+} from '../ports/agent.ts';
 import {
   appConfirmation,
   ContextLimitError,
@@ -397,6 +402,7 @@ export interface ThreadDependencies {
     query?: string,
     connectionId?: string,
   ) => Promise<unknown>;
+  browserPolicy?: (turn: TurnRef, request: BrowserPolicyStep, signal: AbortSignal) => Promise<void>;
   browserStep: (
     turn: TurnRef,
     request: BrowserStep,
@@ -3133,6 +3139,14 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       requestCredential: fenced((input, admit) =>
         dependencies.requestCredential(ref, input, admit),
       ),
+      ...(dependencies.browserPolicy
+        ? {
+            browserPolicy: fenced(async (request: BrowserPolicyStep) => {
+              await dependencies.browserPolicy!(ref, request, signal);
+              await ensureCurrent();
+            }),
+          }
+        : {}),
       browserStep: fenced(
         (request: BrowserStep, admit?: (asks: boolean, read?: boolean) => Promise<void>) =>
           dependencies.browserStep(

@@ -94,7 +94,7 @@ const modelRates = z.object({
   tiers: z.array(z.object({ ...rates, inputTokensAbove: z.number().nonnegative() })).optional(),
 });
 
-function modelPricing(model: ModelDefinition): ModelChoice['pricing'] {
+export function modelPricing(model: ModelDefinition): ModelChoice['pricing'] {
   if (model.spec.provider === 'compatible') return undefined;
   if (model.choice.id === 'openrouter/auto') return 'variable';
   const cost = modelRates.safeParse(model.spec.cost).data;
@@ -1659,6 +1659,17 @@ export function createModelService(options: {
       const value = row && (await read(row.id));
       return value?.type === 'api_key' ? value : undefined;
     },
+    async decisionCredential(connectionId: string, provider: 'openai' | 'openrouter') {
+      const state = await store.read();
+      const row = state.connections.find((item) => item.id === connectionId);
+      if (!row || row.provider !== provider || row.method === 'subscription')
+        throw new ConnectionError('The selected decision connection is unavailable.');
+      if (row.status !== 'connected') throw attention(row);
+      const value = await read(row.id);
+      if (value?.type !== 'api_key')
+        throw new ConnectionError('The selected decision connection has no API credential.');
+      return value;
+    },
     async apiKey(provider: ModelProvider) {
       return (await service.apiCredential(provider))?.key;
     },
@@ -1680,6 +1691,40 @@ export function createModelService(options: {
     },
     hasClassificationModel(otherConnections = false) {
       return Boolean(classificationModel(otherConnections));
+    },
+    classificationView(otherConnections = true) {
+      const candidate = classificationModel(otherConnections);
+      return candidate
+        ? {
+            provider: candidate.row.provider,
+            model: candidate.definition.choice.id,
+            name: candidate.definition.choice.name,
+            available: true,
+          }
+        : {
+            provider: 'unconfigured' as const,
+            model: '',
+            name: 'No classification model available',
+            available: false,
+          };
+    },
+    auxiliaryView() {
+      try {
+        const { row, definition } = chosen(true, selection);
+        return {
+          provider: row.provider,
+          model: definition.choice.id,
+          name: definition.choice.name,
+          available: true,
+        };
+      } catch {
+        return {
+          provider: 'unconfigured' as const,
+          model: '',
+          name: 'No auxiliary model available',
+          available: false,
+        };
+      }
     },
     async resolveClassification(otherConnections = false): Promise<ModelAccess | undefined> {
       const candidate = classificationModel(otherConnections);

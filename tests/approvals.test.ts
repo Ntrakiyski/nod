@@ -1818,6 +1818,8 @@ test(
       await db.initializeDatabase();
       await thread.initializeThreads();
       await personal.initialize({ workers: false });
+      const { createPolicies, PolicyError } = await import('../src/server/policies.ts');
+      const policies = await createPolicies({ pool: db.pool, ownerId });
       let answerReply = (reply: string) => trust.answer(reply);
       const approved = await createApprovals(
         async (action, args, context) => {
@@ -1843,6 +1845,7 @@ test(
           await duringRepeat(input, signal);
           return repeatedAction;
         },
+        policies,
       );
       const checked = (base: typeof approved): typeof approved => ({
         ...base,
@@ -1910,6 +1913,7 @@ test(
       const trust = createTrust({
         pool: db.pool,
         ownerId,
+        policies,
         review: async (instructions, input) => {
           if ('expiredConfirmation' in input && 'reply' in input)
             return {
@@ -1943,6 +1947,180 @@ test(
           };
         },
       });
+      await t.test(
+        'Policies ask overrides permissive trust and refuses unattended work without proposals',
+        async (t) => {
+          const action = 'GMAIL_SEND_EMAIL';
+          const args = {
+            recipient_email: 'synthetic@example.test',
+            body: 'Synthetic policy message',
+          };
+          const set = async (effect: 'allow' | 'ask' | 'deny') =>
+            policies.save({
+              ...(await policies.read()),
+              rules: [
+                {
+                  id: randomUUID(),
+                  name: 'Synthetic send restriction',
+                  effect,
+                  enabled: true,
+                  match: { action },
+                },
+              ],
+            });
+          t.after(async () => {
+            await policies.save({ ...(await policies.read()), rules: [] });
+          });
+          aligned = true;
+          const turn = await begin('Send the synthetic policy message.');
+          await set('allow');
+          duringReview = async () => {
+            await set('ask');
+          };
+          const beforeReview = reviews.length;
+          const verdict = await trust.check(turn, action, args);
+          assert.equal(reviews.length, beforeReview + 1);
+          assert.equal(verdict.confirm, true);
+          duringReview = async () => {};
+          const afterReview = reviews.length;
+          assert.equal((await trust.check(turn, action, args)).confirm, true);
+          assert.equal(reviews.length, afterReview);
+          const callsBefore = calls.length;
+          const result = await approved.request(turn, action, args, { allowed: true });
+          assert.ok(result && typeof result === 'object' && appConfirmation in result);
+          assert.equal((await proposal(turn.turnId)).status, 'pending');
+          assert.equal(calls.length, callsBefore);
+          await finish(turn.turnId);
+          for (const source of ['event', 'schedule'] as const) {
+            const background = await begin('Send a synthetic background message.', { source });
+            if (source === 'schedule') await attachSchedule(background);
+            const reviewsBefore = reviews.length;
+            await assert.rejects(trust.check(background, action, args), PolicyError);
+            await assert.rejects(approved.request(background, action, args, { allowed: true }), {
+              notRun: true,
+            });
+            assert.equal(reviews.length, reviewsBefore);
+            assert.equal(await proposal(background.turnId), undefined);
+            assert.equal(await assistantMessages(background.turnId), 0);
+            assert.equal(calls.length, callsBefore);
+            await finish(background.turnId, 'succeeded');
+          }
+          await set('deny');
+          const denied = await begin('Send the synthetic denied message.');
+          await assert.rejects(trust.check(denied, action, args), PolicyError);
+          await assert.rejects(
+            approved.request(denied, action, args, { allowed: true }),
+            PolicyError,
+          );
+          assert.equal(await proposal(denied.turnId), undefined);
+          assert.equal(calls.length, callsBefore);
+          await finish(denied.turnId);
+        },
+      );
+      await t.test(
+        'Policies keep restricted and newly revoked reads out of unattended discovery',
+        async (t) => {
+          const action = 'GMAIL_FETCH_EMAILS';
+          const set = async (effect: 'allow' | 'ask' | 'deny') =>
+            policies.save({
+              ...(await policies.read()),
+              rules: [
+                {
+                  id: randomUUID(),
+                  name: 'Synthetic read restriction',
+                  effect,
+                  enabled: true,
+                  match: { action },
+                },
+              ],
+            });
+          t.after(async () => {
+            await policies.save({ ...(await policies.read()), rules: [] });
+          });
+          let reviewed = 0;
+          let revoke = false;
+          const checking = createTrust({
+            pool: db.pool,
+            ownerId,
+            policies,
+            review: async () => {
+              reviewed++;
+              if (revoke) await set('deny');
+              return { readOnly: true };
+            },
+          });
+          const read = () => checking.readOnly(action, {}, {}, new AbortController().signal);
+          for (const effect of ['ask', 'deny'] as const) {
+            await set(effect);
+            assert.equal(await read(), false);
+            assert.equal(reviewed, 0);
+          }
+          await set('allow');
+          assert.equal(await read(), true);
+          assert.equal(reviewed, 1);
+          revoke = true;
+          assert.equal(await read(), false);
+          assert.equal(reviewed, 2);
+        },
+      );
+      await t.test(
+        'Policies recheck exact confirmed actions and never dispatch a newly denied snapshot',
+        async (t) => {
+          const action = 'GMAIL_SEND_EMAIL';
+          const args = {
+            recipient_email: 'synthetic-confirmed@example.test',
+            body: 'Synthetic exact snapshot',
+          };
+          const id = randomUUID();
+          const set = async (effect: 'ask' | 'deny') =>
+            policies.save({
+              ...(await policies.read()),
+              rules: [
+                {
+                  id,
+                  name: 'Synthetic confirmed restriction',
+                  effect,
+                  enabled: true,
+                  match: { action },
+                },
+              ],
+            });
+          t.after(async () => {
+            await policies.save({ ...(await policies.read()), rules: [] });
+          });
+          await set('ask');
+          const turn = await begin('Send the exact synthetic confirmed message.');
+          const approvalId = await propose(turn, action, args);
+          await finish(turn.turnId);
+          await confirm(approvalId, true);
+          assert.equal((await stored(approvalId)).status, 'confirmed');
+          const before = calls.length;
+          await set('deny');
+          await execute(approvalId);
+          const denied = await stored(approvalId);
+          assert.equal(denied.status, 'expired');
+          assert.match(JSON.stringify(denied.result), /Policies/);
+          assert.equal(calls.length, before);
+          await policies.save({ ...(await policies.read()), rules: [] });
+          await execute(approvalId);
+          assert.equal(calls.length, before);
+          await finish(denied.execution_turn_id, 'succeeded');
+          await set('ask');
+          const allowed = await begin('Send a second exact synthetic confirmed message.');
+          const secondArgs = { ...args, body: 'Synthetic second exact snapshot' };
+          const allowedId = await propose(allowed, action, secondArgs);
+          await finish(allowed.turnId);
+          await confirm(allowedId, true);
+          await execute(allowedId);
+          assert.equal((await stored(allowedId)).status, 'completed');
+          assert.equal(calls.length, before + 1);
+          assert.deepEqual(calls.at(-1)?.args, secondArgs);
+          assert.equal(calls.at(-1)?.context.confirmed, true);
+          await execute(allowedId);
+          assert.equal(calls.length, before + 1);
+          await finish((await stored(allowedId)).execution_turn_id, 'succeeded');
+        },
+      );
       await t.test(
         'e2e curators classify typed approval replies without a live model',
         async (t) => {

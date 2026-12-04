@@ -26,6 +26,7 @@ import {
   MessageRejectedError,
   type AgentToolMetadata,
   type BrowserStep,
+  type BrowserPolicyStep,
   type Documentation,
   type RuntimeContext,
   type SkillLibrary,
@@ -1257,8 +1258,34 @@ export function nodTools(
   };
   const { browserId } = turn.execution;
   const { signal } = context;
-  const screenshot = async (overrideSignal?: AbortSignal) => {
+  let policyPage: BrowserPolicyStep['page'];
+  const rememberPage = (page: { url: string }) => {
+    try {
+      policyPage = { url: page.url, origin: new URL(page.url).origin };
+    } catch {
+      policyPage = undefined;
+    }
+  };
+  const browserPolicy = async (
+    step: BrowserPolicyStep['step'],
+    requiresTrust = false,
+    activeSignal: AbortSignal = signal,
+  ) => {
+    activeSignal.throwIfAborted();
+    await context.browserPolicy?.({
+      step,
+      requiresTrust,
+      ...(policyPage ? { page: { ...policyPage } } : {}),
+      subagent: Boolean(turn.execution.parentRunId),
+    });
+    activeSignal.throwIfAborted();
+  };
+  const screenshot = async (
+    overrideSignal?: AbortSignal,
+    step: BrowserPolicyStep['step'] = { action: 'screenshot' },
+  ) => {
     const activeSignal = overrideSignal ?? signal;
+    await browserPolicy(step, false, activeSignal);
     const bytes = await computer.screenshot(browserId, activeSignal);
     activeSignal.throwIfAborted();
     if (bytes && computer.screenStatus && computer.screenStatus(browserId).state !== 'live')
@@ -1299,6 +1326,7 @@ export function nodTools(
     pressing = same && Boolean(pressed);
   };
   const handOff = async (text: string | undefined) => {
+    await browserPolicy({ action: 'handoff', text });
     if (turn.execution.parentRunId)
       throw new Error(
         'Return the browser blocker to the parent agent. A subagent cannot hand over its browser.',
@@ -1334,26 +1362,32 @@ export function nodTools(
       }
     | { output: unknown }
   > => {
-    if (!context.browserStep) return { binding: {} };
+    if (!context.browserStep) {
+      await browserPolicy(step, false, checkSignal);
+      return { binding: {} };
+    }
     checkSignal.throwIfAborted();
     const page = await computer.currentPage(
       browserId,
       step.action === 'upload' ? { action: 'click', selector: step.selector } : step,
     );
     checkSignal.throwIfAborted();
+    rememberPage(page);
     const control = page.controls?.length === 1 ? page.controls[0]! : undefined;
     const choice =
       ['check', 'uncheck'].includes(step.action) && control?.name
         ? `${step.action === 'check' ? 'Checked' : 'Unchecked'}: ${control.name}`
         : undefined;
-    if (
+    const input = Boolean(
       control &&
       inputRoles.has(control.role) &&
       (!page.submits || (control.role === 'link' && page.submits === 'unknown')) &&
       !page.dialog &&
       ['click', 'press', 'select', 'check', 'uncheck'].includes(step.action) &&
-      !(step.action === 'press' && isEnterKey(step.key))
-    )
+      !(step.action === 'press' && isEnterKey(step.key)),
+    );
+    await browserPolicy(step, !input, checkSignal);
+    if (input)
       return {
         binding: {
           expectOrigin: page.origin,
@@ -1392,13 +1426,19 @@ export function nodTools(
     options?: { observe?: boolean; signal?: AbortSignal },
   ): Promise<{ page: BrowserObservation; choice?: string } | { output: unknown }> => {
     const activeSignal = options?.signal ?? signal;
-    if (step.action === 'evaluate' && context.browserStep)
+    if (step.action === 'evaluate' && context.browserStep) {
+      await browserPolicy(step, false, activeSignal);
       try {
-        return { page: await computer.act(browserId, { ...step, readOnly: true }, activeSignal) };
+        policyPage = undefined;
+        const page = await computer.act(browserId, { ...step, readOnly: true }, activeSignal);
+        rememberPage(page);
+        return { page };
       } catch (error) {
         if (!(error instanceof BrowserActionError && error.code === 'browser_script_writes'))
           throw error;
       }
+    }
+    if (!commits(step)) await browserPolicy(step, false, activeSignal);
     const checked = commits(step) ? await check(step, activeSignal) : { binding: {} };
     if ('output' in checked) return { output: checked.output };
     started?.();
@@ -1407,6 +1447,7 @@ export function nodTools(
       step.action !== 'snapshot' &&
       step.action !== 'evaluate' &&
       step.action !== 'tab_list';
+    policyPage = undefined;
     const page = await computer.act(
       browserId,
       {
@@ -1416,6 +1457,7 @@ export function nodTools(
       },
       activeSignal,
     );
+    rememberPage(page);
     if ('record' in checked) await checked.record?.();
     return { page, choice: checked.choice };
   };
@@ -1675,7 +1717,7 @@ export function nodTools(
     bind(toolDefinitions.browser, async ({ action, name, ...rest }) => {
       if (action === 'handoff') return handOff(rest.text);
       if (action === 'screenshot') {
-        const bytes = await screenshot();
+        const bytes = await screenshot(undefined, { action, name });
         if (!bytes) return 'Open a browser URL first.';
         return {
           content: [{ type: 'image', data: bytes.toString('base64'), mimeType: 'image/png' }],
@@ -1684,7 +1726,7 @@ export function nodTools(
       }
       if (action === 'share_screenshot') {
         if (!context.publishScreenshot) throw new Error('Screenshot publishing is unavailable.');
-        const bytes = await screenshot();
+        const bytes = await screenshot(undefined, { action, name });
         if (!bytes) throw new Error('The browser does not have an available screenshot.');
         return {
           ...(await context.publishScreenshot(bytes, name)),
@@ -1693,6 +1735,7 @@ export function nodTools(
         };
       }
       if (action === 'download') {
+        await browserPolicy({ action, selector: rest.selector, url: rest.url, name });
         if (!context.publishBrowserFile) throw new Error('Browser file delivery is unavailable.');
         let file;
         try {
@@ -1721,14 +1764,16 @@ export function nodTools(
       if (action === 'upload') {
         if (!context.readWorkspaceFile) throw new Error('Browser file upload is unavailable.');
         if (!rest.selector || !rest.path) throw new Error('Choose a file and upload field.');
-        const bytes = await context.readWorkspaceFile(rest.path, fileBytes);
         const checked = await check({ action, selector: rest.selector, path: rest.path });
         if ('output' in checked) return checked.output;
+        const bytes = await context.readWorkspaceFile(rest.path, fileBytes);
+        policyPage = undefined;
         const page = await computer.upload(
           browserId,
           { selector: rest.selector, name: basename(rest.path), bytes, ...checked.binding },
           signal,
         );
+        rememberPage(page);
         await checked.record?.();
         return observed({ action }, page);
       }
@@ -1751,12 +1796,11 @@ export function nodTools(
       if ('filled' in result) {
         signal.throwIfAborted();
         try {
+          const done = await act({ action: 'snapshot' });
+          if ('output' in done) return { filled: true };
           return {
             filled: true,
-            observation: observed(
-              { action: 'snapshot' },
-              await computer.act(browserId, { action: 'snapshot' }, signal),
-            ),
+            observation: observed({ action: 'snapshot' }, done.page),
           };
         } catch {
           signal.throwIfAborted();

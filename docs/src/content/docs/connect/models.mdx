@@ -323,9 +323,11 @@ To compare what each model declares with how it scores on computer use, tool sel
 
 Nod can use a decision model to check action permission, read confirmation replies, and check emails that give account access. Your selected text model writes most confirmation questions and button labels in your conversation language. For permanent Gmail deletion, Nod writes a fixed question and button label from verified target details in English, regardless of your conversation language, without a wording-model request. You can answer in any language. Nod selects each checker before its request. A failed check never switches models.
 
+Open **Decisions** in the sidebar to select a checker independently for **Permission**, **Read-only actions**, **Confirmation replies**, and **Email access secrets**. Saved choices override the defaults below. Leave a purpose on its default to preserve existing routing. See [Decision settings](/how-it-works/decisions/).
+
 ### Select the action checker
 
-Set `NOD_TRUST_MODEL` in the server configuration, then [apply the change](/deploy/configuration/#how-settings-work).
+For purposes without a saved Decisions override, set `NOD_TRUST_MODEL` in the server configuration, then [apply the change](/deploy/configuration/#how-settings-work).
 
 | Value      | Action permission, strict app reads, and confirmation replies                                           |
 | ---------- | ------------------------------------------------------------------------------------------------------- |
@@ -351,7 +353,7 @@ These keys can come from a connection other than your chat model. ChatGPT subscr
 NOD_TRUST_MODEL=decision
 ```
 
-There is no separate decision-model setting. Nod selects the model. The confirmation writer and wording check receive the proposed action and arguments, available target details and task or schedule context, and page-visible text for browser confirmations. Nod redacts known secrets and private links first. The action and reply classifiers still use the selected trust mode.
+An explicit Decisions choice uses that evaluator and connection without switching on failure. Removing its connection leaves the saved choice unavailable; it does not restore default routing. The confirmation writer and wording check remain separate. They receive the proposed action and arguments, available target details and task or schedule context, and page-visible text for browser confirmations. Nod redacts known secrets and private links first.
 
 The gate receives the complete action, owner messages and rules. It receives no tool results or page text. It must preserve exact targets and terms. The server obtains a permission quote from the selected owner source and checks it against the original words. Choosing a source cannot authorize an action by itself.
 
@@ -373,7 +375,7 @@ These checks decide action permission. They are not a general content safety fil
 
 ### Account-access email checks
 
-Account-access email checks have separate connection rules in every mode. Without a decision service, email checks use the connection's smaller background model.
+Without an explicit **Email access secrets** choice in Decisions, account-access email checks have separate connection rules in every mode. Without a decision service, email checks use the connection's smaller background model.
 
 Pick a capable checker if Nod acts for you. See the [trust check](/trust/approvals/) and [decision evals](/contribute/evals/#compare-decision-checks).
 
@@ -385,7 +387,7 @@ Pick a capable checker if Nod acts for you. See the [trust check](/trust/approva
 
 These calls are billed through the connection that runs them. GPT Decisions is paid API use, separate from a ChatGPT subscription. OpenRouter sends the checks to TypeSafe, even when you selected a chat model from another provider. See [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions) and [Jev on OpenRouter](https://openrouter.ai/blog/insights/what-is-jev/).
 
-In a source install or self-hosted server, set `TYPESAFE_API_KEY` in `.env` to use Jev directly (`jev-1.13.0`) for these checks. The key selects TypeSafe regardless of your chat connection. Remove it to use the connection rules above, then [apply the configuration change](/deploy/configuration/#how-settings-work). The key stays on the server and is not added to **Models**.
+In a source install or self-hosted server, set `TYPESAFE_API_KEY` in `.env` to use Jev directly (`jev-1.13.0`) for default email checks. Without a saved override, the key selects TypeSafe regardless of your chat connection. Remove it to use the connection rules above, then [apply the configuration change](/deploy/configuration/#how-settings-work). The key stays on the server and is not added to **Models**. Decisions also offers the configured direct connection for an explicit Jev 1.14 choice.
 
 If an email check fails, Nod keeps its subject and content private. The reason can say that the connection failed or the service returned an error. It can also say that Nod could not read or check the answer. It includes the HTTP status when one is available. If no specific cause is available, Nod says that the check failed. These details contain no email content or provider error body. A failed check cannot approve an action or use another provider. See [Approvals and the trust check](/trust/approvals/).
 

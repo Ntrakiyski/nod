@@ -105,6 +105,7 @@ type SignInInput = z.input<typeof requestInput>;
 type VaultOptions = {
   signal?: AbortSignal;
   analytics?: CaptureAnalytics;
+  policy?(turn: TurnRef, action: string, args: Record<string, unknown>): Promise<void>;
   onOwnerUse?(
     entry: {
       action: 'reveal';
@@ -993,6 +994,9 @@ export async function createVault(pool: Pool, options: VaultOptions) {
 
   async function fill(turn: TurnRef, ownerId: string, entryId: string, raw: SignInInput) {
     if (ownerId !== owner) throw new VaultError('This task belongs to another owner.', 409);
+    const args = { website: credentialOrigin(raw.origin), kind: 'sign_in', itemId: entryId };
+    const policy = options.policy;
+    if (policy) await policy(turn, 'NOD_sign_in', args);
     const input = await inspectRequest(browserOf(turn), raw);
     const root = await rootTurn(pool, turn, ownerId);
     if (!root) throw new VaultError('This task can no longer use credentials.', 409);
@@ -1008,6 +1012,7 @@ export async function createVault(pool: Pool, options: VaultOptions) {
         itemId: entryId,
       },
       {
+        beforeEntry: policy ? () => policy(turn, 'NOD_sign_in', args) : undefined,
         prepare: async (client) => {
           if (!(await currentTurn(client, turn, ownerId, ' FOR UPDATE OF u NOWAIT')))
             throw new VaultError('This task step is no longer active.', 409);

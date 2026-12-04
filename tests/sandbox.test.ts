@@ -28,7 +28,10 @@ import test from 'node:test';
 import Fastify from 'fastify';
 import { promisify } from 'node:util';
 import { parse } from 'yaml';
-import type { WorkspaceSession } from '../src/ports/computer.ts';
+import type { Computer, WorkspaceSession } from '../src/ports/computer.ts';
+import type { BrowserPolicyStep, RuntimeContext } from '../src/ports/agent.ts';
+import type { Turn } from '../src/runtime/turn.ts';
+import { nodTools } from '../src/runtime/tools.ts';
 import { threadIdentity } from '../src/ports/thread-identity.ts';
 import { isPublicAddress, publicUrl } from '../src/providers/agent-browser/network.ts';
 import {
@@ -52,6 +55,118 @@ import { createLocalFiles, localFileRules } from '../src/server/local-files.ts';
 import { computerAppRule, createComputerUse, systemShortcut } from '../src/server/computer-use.ts';
 import { fileBytes } from '../src/shared/files.ts';
 import type { Pool } from 'pg';
+
+test('browser policies refuse reads and input before any provider command, including browser runs', async () => {
+  const requests: BrowserPolicyStep[] = [];
+  let commands = 0;
+  const computer = new Proxy({} as Computer, {
+    get: () => async () => {
+      commands++;
+      throw new Error('Unexpected browser provider command');
+    },
+  });
+  const context = {
+    signal: new AbortController().signal,
+    browserPolicy: async (request: BrowserPolicyStep) => {
+      requests.push(request);
+      throw new Error('Synthetic policy refusal');
+    },
+    browserStep: async () => {
+      throw new Error('Unexpected browser approval');
+    },
+    publishScreenshot: async () => {
+      throw new Error('Unexpected screenshot publication');
+    },
+  } as unknown as RuntimeContext;
+  const tools = nodTools({
+    context,
+    computer,
+    execution: { browserId: 'synthetic-browser', parentRunId: 'synthetic-parent' },
+  } as Turn);
+  const browser = tools.find((tool) => tool.name === 'browser')!;
+  for (const step of [
+    { action: 'open', url: 'https://example.test/target' },
+    { action: 'snapshot' },
+    { action: 'fill', selector: '#search', text: 'synthetic' },
+    { action: 'type', text: 'synthetic' },
+    { action: 'evaluate', script: 'document.title' },
+    { action: 'screenshot' },
+    { action: 'share_screenshot' },
+    { action: 'download', url: 'https://example.test/file' },
+    { action: 'handoff', text: 'Synthetic handoff' },
+  ]) {
+    await assert.rejects(browser.execute(step), /Synthetic policy refusal/);
+    const request = requests.at(-1)!;
+    assert.deepEqual(
+      Object.fromEntries(Object.entries(request.step).filter(([, value]) => value !== undefined)),
+      step,
+    );
+    assert.equal(request.subagent, true);
+    assert.equal(request.requiresTrust, false);
+    assert.equal(request.page, undefined);
+  }
+  const run = tools.find((tool) => tool.name === 'browser_run')!;
+  for (const code of [
+    'await page.snapshot();',
+    'await page.fill("#search", "synthetic");',
+    'await page.screenshot();',
+  ])
+    await assert.rejects(run.execute({ code }), /Synthetic policy refusal/);
+  assert.equal(requests.length, 12);
+  assert.equal(commands, 0);
+});
+
+test('browser policies receive existing URL metadata without replacing commit approval', async () => {
+  const requests: BrowserPolicyStep[] = [];
+  const commands: string[] = [];
+  const page = { url: 'https://example.test/form', origin: 'https://example.test' };
+  const context = {
+    signal: new AbortController().signal,
+    browserPolicy: async (request: BrowserPolicyStep) => {
+      requests.push(request);
+      if (!request.requiresTrust && request.step.action !== 'open')
+        throw new Error('Synthetic ask refuses dispatch');
+    },
+    browserStep: async () => {
+      commands.push('approval');
+      return 'run';
+    },
+  } as unknown as RuntimeContext;
+  const computer = {
+    act: async (_id: string, step: { action: string }) => {
+      commands.push(step.action);
+      return { url: page.url, text: 'Synthetic page' };
+    },
+    currentPage: async (_id: string, step: { selector?: string }) => {
+      commands.push('currentPage');
+      return step.selector === '#search'
+        ? { ...page, controls: [{ role: 'textbox', name: 'Synthetic search' }] }
+        : page;
+    },
+  } as unknown as Computer;
+  const tools = nodTools({
+    context,
+    computer,
+    execution: { browserId: 'synthetic-browser' },
+    visited: () => {},
+  } as unknown as Turn);
+  const browser = tools.find((tool) => tool.name === 'browser')!;
+  await browser.execute({ action: 'open', url: page.url });
+  await assert.rejects(browser.execute({ action: 'snapshot' }), /Synthetic ask refuses dispatch/);
+  assert.deepEqual(commands, ['open']);
+  assert.equal(requests[0]!.page, undefined);
+  assert.deepEqual(requests[1]!.page, page);
+  await browser.execute({ action: 'click', selector: '#submit' });
+  assert.deepEqual(commands, ['open', 'currentPage', 'approval', 'click']);
+  assert.deepEqual(requests[2]!.page, page);
+  assert.equal(requests[2]!.requiresTrust, true);
+  await assert.rejects(
+    browser.execute({ action: 'click', selector: '#search' }),
+    /Synthetic ask refuses dispatch/,
+  );
+  assert.deepEqual(commands, ['open', 'currentPage', 'approval', 'click', 'currentPage']);
+  assert.equal(requests[3]!.requiresTrust, false);
+});
 
 if (process.env.NOD_TEST_WORKSPACE_IMAGE)
   test(

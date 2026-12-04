@@ -7,6 +7,8 @@ sidebar:
 
 Before Nod runs an action in a connected app, or a step in its browser that could send, submit or change something, the Nod server asks one checker whether you asked for it. For work you request, reads and drafts run by default unless your instructions forbid the action or require confirmation first. Anything else runs only when your words or [your rules](#your-rules) ask for it. Otherwise Nod asks you.
 
+[Policies](/trust/policies/) adds deterministic restrictions before these defaults. **Deny** stops a matching action even after confirmation. **Ask every time** requires exact confirmation in owner-interactive work and refuses unattended scheduled or event work. **Normal Trust** grants no extra authority. Global and bot restrictions combine, with the strongest effect winning.
+
 ## Your request covers its steps
 
 Ask for an outcome and Nod takes the steps it needs, in the apps, accounts and websites you named, up to the order, booking or message you asked for. You are not asked about each step on the way, however many calls it takes, such as moving emails in batches or renaming files one by one. Searches, filters and navigation run without confirmation, including a search form that uses POST. A flight search covers airport, date and cabin choices, but does not authorize booking or a traveler profile change. If a coordinate does not identify a control, Nod inspects the page again instead of asking you to approve a vague click.
@@ -41,7 +43,7 @@ Private preparation starts on its own for every connected app: it reads, prepare
 
 ## What the checker sees
 
-By default, the checker uses your selected model at its lowest reasoning setting, even when the work runs on [another model](/connect/models/#models-for-each-kind-of-work). A server setting can choose a small LLM or prefer decision models instead. See [Select the action checker](/connect/models/#select-the-action-checker). One review covers every app action, reads included: run it, or ask you? To run something it must also name [what allows it](#because-you-said). Looking up which app tools exist reads no account data, so it runs without a check. With a [local model](/connect/local-models/), the default checker is that model, and smaller models decide less reliably.
+By default, the checker uses your selected model at medium effort when available, otherwise its first offered effort, even when the work runs on [another model](/connect/models/#models-for-each-kind-of-work). A server setting can choose a small LLM or prefer decision models instead. **Decisions** can override each existing check separately. See [Decision settings](/how-it-works/decisions/). One review covers every app action, reads included: run it, or ask you? To run something it must also name [what allows it](#because-you-said). Looking up which app tools exist reads no account data, so it runs without a model check. With a [local model](/connect/local-models/), the default checker is that model, and smaller models decide less reliably.
 
 Reading your reply to a confirmation can use a decision model instead. See [Decision checks](/connect/models/#decision-checks).
 

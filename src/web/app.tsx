@@ -42,6 +42,8 @@ import { capturePageview } from './lib/analytics';
 const Usage = lazy(() => import('./pages/usage').then((m) => ({ default: m.Usage })));
 const Vault = lazy(() => import('./pages/vault').then((m) => ({ default: m.Vault })));
 const Apps = lazy(() => import('./pages/apps').then((m) => ({ default: m.Apps })));
+const Decisions = lazy(() => import('./pages/decisions').then((m) => ({ default: m.Decisions })));
+const Policies = lazy(() => import('./pages/policies').then((m) => ({ default: m.Policies })));
 const Channels = lazy(() => import('./pages/channels').then((m) => ({ default: m.Channels })));
 const Artifacts = lazy(() => import('./pages/artifacts').then((m) => ({ default: m.Artifacts })));
 const Payment = lazy(() => import('./pages/payment').then((m) => ({ default: m.Payment })));
@@ -415,6 +417,8 @@ function Workspace({
                   <Apps key={ownerId} configuration={state?.configuration} onAsk={askInChat} />
                 )}
                 {path === '/channels' && <Channels />}
+                {path === '/decisions' && <Decisions />}
+                {path === '/policies' && <Policies />}
                 {path === '/artifacts' && <Artifacts />}
                 {path === '/tasks' && (
                   <Scheduled onAsk={askInChat} activity={connected ? state?.activity : undefined} />

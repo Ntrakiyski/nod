@@ -23,6 +23,7 @@ import { computerRequestArgs, isComputerAction } from './computer-use.ts';
 import { createErrorRedactor } from './redaction.ts';
 import type { CaptureAnalytics } from './analytics.ts';
 import type { TrustBasis } from './trust-basis.ts';
+import type { createPolicies } from './policies.ts';
 import {
   ownerChatRevision,
   validateInstructionChange,
@@ -40,6 +41,7 @@ export interface ApprovalExecutionContext {
   expectedRevision?: number;
   basis?: TrustBasis;
   instructionChange?: InstructionChange;
+  confirmed?: true;
 }
 
 export interface ApprovalWork {
@@ -337,8 +339,9 @@ export async function createApprovals(
   preflight?: (
     action: string,
     args: Record<string, unknown>,
-    expectedRevision?: number,
-    client?: PoolClient,
+    expectedRevision: number | undefined,
+    client: PoolClient | undefined,
+    context: { turn: TurnRef; confirmed: boolean },
   ) => Promise<void>,
   interpret?: (reply: string, signal?: AbortSignal) => Promise<boolean | undefined>,
   describe?: (
@@ -351,6 +354,7 @@ export async function createApprovals(
     input: ApprovalRepeat,
     signal?: AbortSignal,
   ) => Promise<'new' | 'same' | 'uncertain'>,
+  policies?: Pick<Awaited<ReturnType<typeof createPolicies>>, 'check' | 'assertDispatch'>,
 ) {
   const failureReason = (error: unknown) =>
     Array.from(
@@ -439,6 +443,17 @@ export async function createApprovals(
         current.source === 'resume' && String(current.source_id ?? '').startsWith('task-check:');
       const background =
         !steering && (['event', 'schedule'].includes(origin.source) || scheduledResume);
+      const restriction = await policies?.check(turn, action, snapshot);
+      if (restriction?.effect === 'ask') {
+        if (background)
+          throw Object.assign(
+            conflict(
+              'Your Policies require confirmation for this action, so unattended work did not run it.',
+            ),
+            { notRun: true },
+          );
+        needsConfirmation = true;
+      }
       let authorMessageId: string | null;
       const schedule =
         origin.source === 'schedule' ? await scheduleAuthority(client, origin.id) : undefined;
@@ -635,11 +650,15 @@ export async function createApprovals(
             previous.source_message_id !== current.message_id
               ? await repeatCandidate(previous)
               : undefined;
-          if (fileObservation) await preflight?.(action, snapshot, expectedRevision, client);
+          if (fileObservation)
+            await preflight?.(action, snapshot, expectedRevision, client, {
+              turn,
+              confirmed: false,
+            });
           return { cached: true as const, result: previous.result, repeat: candidate };
         }
       }
-      await preflight?.(action, snapshot, expectedRevision, client);
+      await preflight?.(action, snapshot, expectedRevision, client, { turn, confirmed: false });
       if (
         (needsConfirmation || repeatedScope) &&
         (
@@ -863,6 +882,7 @@ export async function createApprovals(
       refresh();
       return { [appConfirmation]: proposal.question as string };
     }
+    await policies?.assertDispatch(turn, action, snapshot);
     if (options.run) return options.run();
     return execute(action, snapshot, {
       threadId: turn.threadId,
@@ -1033,6 +1053,12 @@ export async function createApprovals(
       ).rows[0];
       if (!selected) return undefined;
       const refused = await (async () => {
+        await policies?.assertDispatch(
+          { threadId: selected.thread_id, turnId },
+          selected.action,
+          selected.args,
+          true,
+        );
         if (selected.instruction_change)
           await validateInstructionChange(client, ownerId, selected.instruction_change);
         return preflight?.(
@@ -1040,6 +1066,7 @@ export async function createApprovals(
           selected.args,
           selected.expected_revision ?? undefined,
           client,
+          { turn: { threadId: selected.thread_id, turnId }, confirmed: true },
         );
       })().then(
         () => undefined,
@@ -1063,6 +1090,7 @@ export async function createApprovals(
       : await execute(approval.action, approval.args, {
           threadId: approval.thread_id,
           turnId,
+          confirmed: true,
           sourceMessageId: approval.source_message_id,
           signal,
           ...(approval.details ? { details: approval.details } : {}),

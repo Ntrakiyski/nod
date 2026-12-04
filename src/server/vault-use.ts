@@ -102,6 +102,7 @@ export async function createVaultUses(
       payment?: SecureEntryUse['payment'];
     },
     operation: {
+      beforeEntry?(signal: AbortSignal): Promise<void>;
       prepare?(client: PoolClient): Promise<void | false>;
       perform(signal: AbortSignal): Promise<T>;
       complete?(client: PoolClient, result: T): Promise<void>;
@@ -117,6 +118,8 @@ export async function createVaultUses(
           409,
           true,
         );
+      if (signal.aborted) throw stoppedBeforeEntry();
+      if (operation.beforeEntry) await operation.beforeEntry(signal);
       if (signal.aborted) throw stoppedBeforeEntry();
       const id = use.id ?? randomUUID();
       const uncertain = (cause?: unknown) => {
@@ -192,7 +195,16 @@ export async function createVaultUses(
       });
       if (!ready) return;
       let stage: 'claim' | 'entry' | 'completion' = 'claim';
+      let guardRefused = false;
       try {
+        if (signal.aborted) throw stoppedBeforeEntry();
+        if (operation.beforeEntry)
+          try {
+            await operation.beforeEntry(signal);
+          } catch (error) {
+            guardRefused = error instanceof Error && 'notRun' in error && error.notRun === true;
+            throw error;
+          }
         if (signal.aborted) throw stoppedBeforeEntry();
         stage = 'entry';
         const result = await operation.perform(signal);
@@ -207,7 +219,9 @@ export async function createVaultUses(
         captureSecureEntry(analytics, use, 'submitted');
         return result;
       } catch (error) {
-        const notEntered = stage === 'claim' && error instanceof VaultUseError && error.notEntered;
+        const notEntered =
+          stage === 'claim' &&
+          (guardRefused || (error instanceof VaultUseError && error.notEntered));
         if (!notEntered) report(stage, error);
         captureSecureEntry(analytics, use, notEntered ? 'failed' : 'uncertain');
         await pool

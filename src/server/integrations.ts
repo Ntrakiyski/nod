@@ -57,6 +57,7 @@ import { normalizedEmail } from './email-address.ts';
 import { logFailure } from './failure-log.ts';
 import { isLocalFilesAction, type LocalFiles } from './local-files.ts';
 import { BotToolAccessError, botToolAllowed, createBotToolAccess } from './bot-tool-access.ts';
+import { PolicyError } from './policies.ts';
 
 const unverifiedAccount =
   "Nod can't confirm this is the same account, so it can't reconnect it in place. Connect the app again as a new connection; the old one stays in Apps until you remove it.";
@@ -145,6 +146,13 @@ type IntegrationOptions = {
   analytics?: CaptureAnalytics;
   analyticsConsent?: () => { enabled: boolean; revision?: string };
   ownerId: string;
+  policy?(
+    turn: TurnRef | undefined,
+    action: string,
+    args: Record<string, unknown>,
+    dispatch: boolean,
+    confirmed?: boolean,
+  ): Promise<void>;
   wake(
     prompt: string,
     eventId: string,
@@ -1688,14 +1696,17 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
     signal?: AbortSignal,
     expectedBinding?: string,
     beforeDispatch?: () => Promise<void>,
+    confirmed = false,
   ) {
     await assertToolAccess(ownerId, action, args, turn);
+    await options.policy?.(turn, action, args, true, confirmed);
     if (isLocalFilesAction(action)) {
       assertOwner(ownerId);
       signal?.throwIfAborted();
       const localFiles = options.localFiles;
       if (!localFiles) throw new IntegrationError('Local files are unavailable.', 503);
       await localFiles.assertStartedByOwner(turn);
+      await options.policy?.(turn, action, args, true, confirmed);
       return withServiceAnalytics(
         options.analytics,
         { connection_method: 'local', consentRevision: options.analyticsConsent?.().revision },
@@ -1716,7 +1727,14 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
       assertOwner(ownerId);
       if (!options.discovered)
         throw new IntegrationError('Discovered connections are unavailable.', 503);
-      return options.discovered.execute(action, args, turn, signal, expectedBinding);
+      return options.discovered.execute(
+        action,
+        args,
+        turn,
+        signal,
+        expectedBinding,
+        () => options.policy?.(turn, action, args, true, confirmed) ?? Promise.resolve(),
+      );
     }
     assertOwner(ownerId);
     let known: ConnectionRow | undefined;
@@ -1745,6 +1763,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
               });
             if (beforeDispatch) await beforeDispatch();
             await assertToolAccess(ownerId, action, args, turn);
+            await options.policy?.(turn, action, args, true, confirmed);
             signal?.throwIfAborted();
             dispatched = true;
             return session.execute(action, providerArgs, row.account_id!, signal);
@@ -1754,7 +1773,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
         signal,
       );
     } catch (error) {
-      if (error instanceof BotToolAccessError) throw error;
+      if (error instanceof BotToolAccessError || error instanceof PolicyError) throw error;
       const failed =
         error instanceof IntegrationError
           ? error
@@ -1973,10 +1992,12 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
     signal?: AbortSignal,
     pin = false,
     client?: PoolClient,
+    confirmed = false,
   ) {
     assertOwner(ownerId);
     signal?.throwIfAborted();
     await assertToolAccess(ownerId, action, args, turn);
+    await options.policy?.(turn, action, args, false);
     if (isLocalFilesAction(action)) {
       if (!options.localFiles) throw new IntegrationError('Local files are unavailable.', 503);
       if (turn) await options.localFiles.assertStartedByOwner(turn, client);
@@ -2006,6 +2027,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
       connection.consentRevision = consent?.revision ?? 'disabled';
       connection.operation_phase = 'preparation';
       const row = await selectConnection(ownerId, slug, connectionId, false, client);
+      await options.policy?.(turn, action, { ...args, connectionId: row.id }, false);
       if (hasWorkspaceFiles(args)) {
         const read = options.readWorkspaceFile;
         if (!turn && !pin && pinnedWorkspaceFiles(args)) return { ...args, connectionId: row.id };
@@ -2048,6 +2070,13 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
             async (file) => {
               signal?.throwIfAborted();
               await assertToolAccess(ownerId, action, args, turn);
+              await options.policy?.(
+                turn,
+                action,
+                { ...args, connectionId: row.id },
+                true,
+                confirmed,
+              );
               const result = await session.upload!(action, file, signal, row.account_id!);
               signal?.throwIfAborted();
               return result;

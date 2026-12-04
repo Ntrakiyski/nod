@@ -1,0 +1,130 @@
+.decisions-page {
+  --decision-border: var(--border);
+}
+
+.decision-actions,
+.decision-card-heading,
+.decision-test-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.decision-actions {
+  flex-shrink: 0;
+}
+
+.decision-explanation,
+.decision-card {
+  border: 1px solid var(--decision-border);
+  border-radius: 12px;
+  padding: 20px;
+}
+
+.decision-explanation {
+  margin-bottom: 20px;
+}
+
+.decision-explanation p,
+.decision-card p {
+  margin: 0;
+  line-height: 1.6;
+}
+
+.decision-explanation p + p {
+  margin-top: 10px;
+}
+
+.decision-list {
+  display: grid;
+  gap: 16px;
+}
+
+.decision-card {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.decision-card-heading {
+  justify-content: space-between;
+  align-items: flex-start;
+}
+
+.decision-card-heading h2 {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 0 0 4px;
+}
+
+.decision-card-heading p,
+.decision-detail,
+.decision-sample > p {
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+.decision-status {
+  border: 1px solid var(--decision-border);
+  border-radius: 20px;
+  padding: 3px 9px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.decision-status-unavailable,
+.decision-unsaved {
+  color: var(--destructive);
+}
+
+.decision-current {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.decision-current > span {
+  color: var(--muted-foreground);
+}
+
+.decision-card select {
+  max-width: 100%;
+}
+
+.decision-sample {
+  border-top: 1px solid var(--decision-border);
+  padding-top: 12px;
+}
+
+.decision-sample summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.decision-sample[open] > * + * {
+  margin-top: 12px;
+}
+
+.decision-test-controls {
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.decision-test-controls .field {
+  flex: 1;
+  min-width: 180px;
+}
+
+@media (max-width: 640px) {
+  .decisions-page .secondary-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .decision-explanation,
+  .decision-card {
+    padding: 16px;
+  }
+}

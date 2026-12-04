@@ -370,6 +370,8 @@ const appOpenRoutes = new Set([
   '/usage',
   '/vault',
   '/artifacts',
+  '/decisions',
+  '/policies',
   '/settings',
 ]);
 

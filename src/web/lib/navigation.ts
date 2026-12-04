@@ -4,6 +4,8 @@ import {
   FileText,
   Gauge,
   MessageCircle,
+  ListChecks,
+  ShieldCheck,
   Send,
   Vault,
 } from '../components/icons';
@@ -12,6 +14,8 @@ export const sidebarItems = [
   { path: '/', label: 'Chat', key: '1', icon: MessageCircle },
   { path: '/artifacts', label: 'Artifacts', key: '7', icon: FileText },
   { path: '/tasks', label: 'Scheduled', key: '2', icon: CalendarClock },
+  { path: '/decisions', label: 'Decisions', key: '8', icon: ListChecks },
+  { path: '/policies', label: 'Policies', key: '9', icon: ShieldCheck },
   { path: '/apps', label: 'Apps', key: '3', icon: Blocks },
   { path: '/channels', label: 'Channels', key: '4', icon: Send },
   { path: '/usage', label: 'Usage', key: '5', icon: Gauge },

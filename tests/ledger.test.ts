@@ -7,6 +7,91 @@ import { createLedger } from '../src/server/ledger.ts';
 import { fakeExecution, fakeWorkspace } from './runtime-fixtures.ts';
 
 test(
+  'explicit decision evaluators record initiating purposes once in the existing ledger',
+  {
+    skip: !process.env.TEST_DATABASE_URL,
+  },
+  async (t) => {
+    const schema = `test_decision_usage_${randomUUID().replaceAll('-', '')}`;
+    const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const pool = new pg.Pool({
+      connectionString: process.env.TEST_DATABASE_URL,
+      options: `-c search_path=${schema}`,
+    });
+    t.after(async () => {
+      await pool.end();
+      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.end();
+    });
+    await pool.query(
+      'CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text NOT NULL); CREATE TABLE preferences(owner_id text PRIMARY KEY,time_zone text,proactive_paused boolean DEFAULT false)',
+    );
+    const ledger = createLedger({ pool, ownerId: 'synthetic-decisions-owner' });
+    await ledger.initialize();
+    await pool.query("INSERT INTO preferences(owner_id) VALUES('synthetic-decisions-owner')");
+    const event = (): ProviderUsageEvent => ({
+      id: randomUUID(),
+      provider: 'fixture',
+      model: 'synthetic-decision',
+      category: 'review',
+      operation: 'effect',
+      status: 'succeeded',
+      durationMs: 1,
+      costUsd: 0.25,
+      pricing: 'reported',
+    });
+    const native: import('../src/ports/decisions.ts').DecisionModel = {
+      configured: true,
+      async select() {
+        return this;
+      },
+      async check(_request, _signal, report) {
+        report?.(event());
+        return { readOnly: true };
+      },
+    };
+    const wrapped = ledger.decisions(native, 'read_only');
+    await ledger.forOwner(async () => {
+      const pinned = await wrapped.select!();
+      for (let stage = 0; stage < 2; stage++)
+        await pinned!.check({
+          instructions: 'Synthetic protocol stage.',
+          input: {},
+          question: { name: 'effect', choices: [{ value: true, description: 'Read only.' }] },
+        });
+      const llm = ledger.curator(
+        {
+          id: 'synthetic-llm',
+          configured: true,
+          async curate(_request, _signal, report) {
+            report?.({ ...event(), model: 'synthetic-llm', costUsd: 0.5 });
+            return { answer: 'yes' };
+          },
+        },
+        'approval_reply',
+      );
+      await llm.curate({
+        task: 'review',
+        instructions: 'Synthetic confirmation protocol.',
+        input: {},
+      });
+    });
+    const rows = (
+      await pool.query<{ operation: string; cost: number }>(
+        "SELECT details->>'operation' AS operation,cost_usd AS cost FROM model_usage WHERE owner_id=$1 ORDER BY cost_usd",
+        ['synthetic-decisions-owner'],
+      )
+    ).rows;
+    assert.deepEqual(rows, [
+      { operation: 'read_only', cost: 0.25 },
+      { operation: 'read_only', cost: 0.25 },
+      { operation: 'approval_reply', cost: 0.5 },
+    ]);
+  },
+);
+
+test(
   'usage write failures preserve model outcomes and remain strict before new work',
   {
     skip: !process.env.TEST_DATABASE_URL,

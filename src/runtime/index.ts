@@ -19,6 +19,7 @@ import type {
   AgentToolOutcome,
   AgentToolResult,
   BrowserStep,
+  BrowserPolicyStep,
   Documentation,
   MessageFailure,
   ModelFailure,
@@ -1171,6 +1172,15 @@ export function createAgentRuntime(dependencies: {
               context.memoryBrief = undefined;
             return result;
           },
+          ...(context.browserPolicy
+            ? {
+                browserPolicy: async (request: BrowserPolicyStep) => {
+                  assertActive();
+                  await context.browserPolicy!(request);
+                  assertActive();
+                },
+              }
+            : {}),
           ...(context.browserStep
             ? {
                 browserStep: (request: BrowserStep) => context.browserStep!(request, ownerGate()),

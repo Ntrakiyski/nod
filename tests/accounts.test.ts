@@ -49,6 +49,8 @@ import {
 import { createTrust } from '../src/server/trust.ts';
 import { createTrustReview } from '../src/server/trust-review.ts';
 import { trustFacts } from '../src/server/trust-facts.ts';
+import { createDecisionSettings } from '../src/server/decision-settings.ts';
+import type { DecisionPurpose, DecisionSettings } from '../src/shared/decisions.ts';
 import {
   createErrorRedactor,
   environmentSecrets,
@@ -57,6 +59,164 @@ import {
   redactSecretText,
   withoutSecretKeys,
 } from '../src/server/redaction.ts';
+
+test('decision routing pins a logical Jev check and does not fall back after explicit failure', async () => {
+  const purposes: DecisionPurpose[] = [];
+  let stages = 0;
+  let selections = 0;
+  let fallback = 0;
+  const model = { provider: 'typesafe', model: 'jev-1.14.0' };
+  const decisions: import('../src/ports/decisions.ts').DecisionModel = {
+    configured: true,
+    async select() {
+      selections++;
+      return this;
+    },
+    async check(request) {
+      stages++;
+      const plan = request.forModel?.(model) ?? request;
+      return {
+        [plan.question.name]: true,
+        choice: true,
+        probability: 1,
+        model: { ...model, requested: model.model, served: model.model },
+        additional: Object.fromEntries(
+          (plan.additionalQuestions ?? []).map((question) => [
+            question.name,
+            { choice: true, probability: 1 },
+          ]),
+        ),
+      };
+    },
+  };
+  const review = createTrustReview({
+    review: async () => {
+      fallback++;
+      throw new Error('Unexpected default model.');
+    },
+    resolve: async (purpose) => {
+      purposes.push(purpose);
+      if (purposes.length > 1) throw new Error('The saved selection changed between stages.');
+      return { review: async () => undefined, decisions };
+    },
+  });
+  const result = await review(
+    'Read only?',
+    { action: { name: 'SYNTHETIC_list', arguments: {} } },
+    undefined,
+    {
+      name: 'readOnly',
+      choices: [
+        { value: false, description: 'Changes something.' },
+        { value: true, description: 'Reads only.' },
+      ],
+    },
+  );
+  assert.deepEqual(result, { readOnly: true });
+  assert.deepEqual(purposes, ['read_only']);
+  assert.equal(stages, 2);
+  assert.equal(selections, 1);
+  assert.equal(fallback, 0);
+
+  for (const [name, purpose] of [
+    [undefined, 'trust'],
+    ['answer', 'approval_reply'],
+    ['retiredReply', 'approval_reply'],
+    ['repeatedAction', 'approval_reply'],
+  ] as const) {
+    const failing = createTrustReview({
+      review: async () => {
+        fallback++;
+        return { run: true };
+      },
+      resolve: async (actual) => {
+        assert.equal(actual, purpose);
+        throw new Error('Synthetic explicit evaluator unavailable.');
+      },
+    });
+    await assert.rejects(
+      failing(
+        'Check.',
+        {},
+        undefined,
+        name ? { name, choices: [{ value: true, description: 'Yes.' }] } : undefined,
+      ),
+      /explicit evaluator unavailable/,
+    );
+  }
+  assert.equal(fallback, 0);
+});
+
+test('mail access resolver failure protects content without falling back to another model', async () => {
+  let defaults = 0;
+  let resolved = 0;
+  const check = createMailCheck({
+    curator: {
+      id: 'synthetic-mail-curator',
+      configured: true,
+      curate: async () => {
+        defaults++;
+        return { access: false };
+      },
+    },
+    decisions: {
+      configured: true,
+      check: async () => {
+        defaults++;
+        return { access: false };
+      },
+    },
+    resolve: async (purpose) => {
+      assert.equal(purpose, 'access');
+      resolved++;
+      throw new Error('Synthetic disconnected selection.');
+    },
+  });
+  const result = await check([
+    { from: 'sender@example.test', subject: 'Sample', text: 'Synthetic ordinary content.' },
+  ]);
+  assert.equal(resolved, 1);
+  assert.equal(defaults, 0);
+  assert.equal(typeof result[0], 'string');
+});
+
+test('native decision usage keeps its initiating purpose for nested protocol questions', async () => {
+  const usage: ProviderUsageEvent[] = [];
+  const model = createDecisionModel({
+    purpose: 'read_only',
+    resolve: async () => ({
+      provider: 'typesafe',
+      key: 'synthetic-native-key',
+      model: 'jev-1.14.0',
+    }),
+    fetch: async () =>
+      Response.json({
+        answers: { effect: { type: 'noul', noul: 1 } },
+        model: 'jev-1.14.0',
+        usage: { input_tokens: 10, output_tokens: 0, cost: 0.000001 },
+      }),
+  });
+  const answer = await model.check(
+    {
+      instructions: 'Synthetic protocol check.',
+      input: {},
+      question: {
+        name: 'effect',
+        format: 'predicate',
+        choices: [
+          { value: false, description: 'No.' },
+          { value: true, description: 'Yes.' },
+        ],
+      },
+    },
+    undefined,
+    (event) => usage.push(event),
+  );
+  assert.equal((answer as { effect: boolean }).effect, true);
+  assert.equal(usage.length, 1);
+  assert.equal(usage[0].operation, 'read_only');
+  assert.equal(usage[0].costUsd, 0.000001);
+});
 
 test('decision failures retain bounded HTTP and response details', async (t) => {
   const question: DecisionQuestion = {
@@ -4067,6 +4227,248 @@ test('Hostinger AI Router applies model output limits and prices, filters chat m
   );
 });
 
+describe('decision settings', { skip: !process.env.TEST_DATABASE_URL }, () => {
+  test('owner references, revisions and per-purpose routing survive reload without model requests', async (t) => {
+    const schema = `test_decisions_${randomUUID().replaceAll('-', '')}`;
+    const root = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    await root.query(`CREATE SCHEMA ${schema}`);
+    const database = new pg.Pool({
+      connectionString: process.env.TEST_DATABASE_URL,
+      options: `-c search_path=${schema}`,
+      max: 3,
+    });
+    t.after(async () => {
+      await database.end();
+      await root.query(`DROP SCHEMA ${schema} CASCADE`);
+      await root.end();
+    });
+    await database.query(
+      'CREATE TABLE model_connections(id uuid PRIMARY KEY,owner_id text,provider text,method text,status text,models jsonb,created_at timestamptz DEFAULT now())',
+    );
+    const id = randomUUID();
+    const foreignId = randomUUID();
+    const routerId = randomUUID();
+    const definitions = [
+      {
+        choice: {
+          id: 'synthetic-text',
+          name: 'Synthetic text',
+          efforts: ['off'],
+          images: false,
+          contextWindow: 8192,
+        },
+        spec: { input: ['text'], provider: 'compatible' },
+      },
+    ];
+    for (const [connectionId, owner, provider] of [
+      [id, 'owner-a', 'compatible'],
+      [foreignId, 'owner-b', 'compatible'],
+      [routerId, 'owner-a', 'openrouter'],
+    ])
+      await database.query(
+        "INSERT INTO model_connections(id,owner_id,provider,method,status,models) VALUES($1,$2,$3,'api_key','connected',$4)",
+        [connectionId, owner, provider, JSON.stringify(definitions)],
+      );
+    let factories = 0;
+    let ownerRuns = 0;
+    const routed: Array<{ purpose: DecisionPurpose; kind: string }> = [];
+    let nativeFailure = false;
+    let hold: (() => void) | undefined;
+    let wait = false;
+    const create = (ownerId = 'owner-a') =>
+      createDecisionSettings({
+        database,
+        ownerId,
+        typesafeConfigured: () => false,
+        defaultView: () => ({ effective: 'Existing setup', available: true }),
+        defaults: async () => ({
+          review: async () => {
+            throw new Error('Unexpected default model request.');
+          },
+        }),
+        llm: async (selection, purpose) => {
+          factories++;
+          routed.push({ purpose, kind: 'llm' });
+          assert.equal(selection.connectionId, id);
+          return async (_instructions, _input, signal) => {
+            if (wait)
+              await new Promise<void>((resolve) => {
+                hold = resolve;
+              });
+            signal?.throwIfAborted();
+            return { access: false };
+          };
+        },
+        native: async (_setting, purpose) => {
+          factories++;
+          routed.push({ purpose, kind: 'native' });
+          return {
+            configured: true,
+            check: async () => {
+              if (nativeFailure) throw new Error('Synthetic native HTTP 503: synthetic-secret.');
+              return { refused: true };
+            },
+          };
+        },
+        run: async (work) => {
+          ownerRuns++;
+          return work();
+        },
+        safeError: (error) =>
+          error instanceof Error
+            ? error.message.replaceAll('synthetic-secret', '[redacted]')
+            : 'Unknown sample error.',
+      });
+    const service = create();
+    await service.initialize();
+    const initial = await service.view();
+    assert.equal(initial.revision, 0);
+    assert.ok(
+      initial.purposes.every((entry) => entry.source === 'default' && entry.saved === null),
+    );
+    const llm = {
+      kind: 'llm' as const,
+      selection: { connectionId: id, modelId: 'synthetic-text', effort: 'off' as const },
+    };
+    const native = {
+      kind: 'native' as const,
+      evaluator: 'jev-openrouter' as const,
+      connectionId: routerId,
+    };
+    const settings: DecisionSettings = {
+      trust: native,
+      read_only: llm,
+      approval_reply: native,
+      access: llm,
+    };
+    const saved = await service.save({ revision: 0, settings });
+    assert.equal(saved.revision, 1);
+    assert.equal(factories, 0);
+    const reloaded = create();
+    await reloaded.initialize();
+    assert.deepEqual(
+      (await reloaded.view()).purposes.map((entry) => entry.saved),
+      [native, llm, native, llm],
+    );
+    assert.ok((await create('owner-b').view()).purposes.every((entry) => entry.saved === null));
+    for (const purpose of ['trust', 'read_only', 'approval_reply', 'access'] as const)
+      await reloaded.resolve(purpose);
+    assert.deepEqual(routed, [
+      { purpose: 'trust', kind: 'native' },
+      { purpose: 'read_only', kind: 'llm' },
+      { purpose: 'approval_reply', kind: 'native' },
+      { purpose: 'access', kind: 'llm' },
+    ]);
+    await assert.rejects(service.save({ revision: 0, settings }), /changed/);
+    const foreign = { ...llm, selection: { ...llm.selection, connectionId: foreignId } };
+    await assert.rejects(
+      service.save({ revision: 1, settings: { ...settings, access: foreign } }),
+      /available evaluator/,
+    );
+    for (const invalid of [
+      { ...llm, selection: { ...llm.selection, modelId: 'unlisted-model' } },
+      { kind: 'native', evaluator: 'unlisted-native', connectionId: routerId },
+      { ...native, connectionId: foreignId },
+      { ...native, key: 'synthetic-secret', url: 'https://example.test/decisions' },
+    ])
+      await assert.rejects(
+        service.save({ revision: 1, settings: { ...settings, access: invalid } }),
+      );
+    await assert.rejects(
+      service.save({ revision: 1, settings: { ...settings, invented_purpose: null } }),
+    );
+    await assert.rejects(
+      service.testFixture({ purpose: 'invented_purpose', fixture: 'ordinary-email' }),
+    );
+    await assert.rejects(
+      service.testFixture({
+        purpose: 'access',
+        fixture: 'ordinary-email',
+        prompt: 'synthetic-secret',
+      }),
+    );
+    assert.equal(ownerRuns, 0);
+    await database.query("UPDATE model_connections SET status='reconnect' WHERE id=$1", [id]);
+    const disconnected = await service.view();
+    assert.equal(
+      disconnected.purposes.find((entry) => entry.purpose === 'access')?.available,
+      false,
+    );
+    const before = factories;
+    await assert.rejects(service.resolve('access'), /Reconnect/);
+    assert.equal(factories, before);
+    await database.query("UPDATE model_connections SET status='connected' WHERE id=$1", [id]);
+    nativeFailure = true;
+    await assert.rejects(
+      service.testFixture({ purpose: 'trust', fixture: 'covered-action' }),
+      /native HTTP 503/,
+    );
+    assert.equal(ownerRuns, 1);
+    const failedApp = Fastify();
+    service.registerRoutes(failedApp);
+    t.after(() => failedApp.close());
+    const failedResponse = await failedApp.inject({
+      method: 'POST',
+      url: '/api/decisions/test',
+      payload: { purpose: 'trust', fixture: 'covered-action' },
+    });
+    assert.equal(failedResponse.statusCode, 502);
+    assert.match(failedResponse.body, /native HTTP 503/);
+    assert.ok(!failedResponse.body.includes('synthetic-secret'));
+    wait = true;
+    const active = service.testFixture({ purpose: 'access', fixture: 'ordinary-email' });
+    while (!hold) await new Promise((resolve) => setImmediate(resolve));
+    await assert.rejects(
+      service.testFixture({ purpose: 'access', fixture: 'ordinary-email' }),
+      /already running/,
+    );
+    hold();
+    assert.equal((await active).matched, true);
+    wait = false;
+    const cancelled = new AbortController();
+    cancelled.abort(new Error('Synthetic HTTP disconnect.'));
+    await assert.rejects(
+      service.testFixture({ purpose: 'access', fixture: 'ordinary-email' }, cancelled.signal),
+      /disconnect/,
+    );
+    await database.query('DELETE FROM model_connections WHERE id=$1', [id]);
+    assert.deepEqual(
+      (await service.view()).purposes.find((entry) => entry.purpose === 'access')?.saved,
+      llm,
+    );
+    await assert.rejects(service.resolve('access'), /saved decision evaluator is unavailable/);
+    const retained = await service.save({ revision: 1, settings });
+    assert.equal(retained.revision, 2);
+    assert.equal(retained.purposes.find((entry) => entry.purpose === 'access')?.available, false);
+    const restored = await service.save({
+      revision: 2,
+      settings: { trust: null, read_only: null, approval_reply: null, access: null },
+    });
+    assert.ok(restored.purposes.every((entry) => entry.source === 'default'));
+    assert.equal(await service.resolve('trust'), undefined);
+    const app = Fastify();
+    service.registerRoutes(app);
+    t.after(() => app.close());
+    assert.equal(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: '/api/decisions',
+          payload: { revision: 0, settings },
+        })
+      ).statusCode,
+      409,
+    );
+    const request = await app.inject({
+      method: 'POST',
+      url: '/api/decisions/test',
+      payload: { purpose: 'access', fixture: 'ordinary-email', key: 'synthetic-secret' },
+    });
+    assert.equal(request.statusCode, 400);
+    assert.ok(!request.body.includes('synthetic-secret'));
+  });
+});
+
 describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
   async function fixture(t: import('node:test').TestContext) {
     const { createModelService } = await import('../src/server/models.ts');
@@ -4114,6 +4516,32 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     });
     return { create, database, backend, keyStore };
   }
+
+  test('native decision credentials resolve one exact owned connection rather than a provider default', async (t) => {
+    const f = await fixture(t);
+    const owner = await f.create('decision-credential-owner');
+    const other = await f.create('decision-credential-other');
+    await owner.addKey('openai', 'fixture-decision-first-key');
+    await owner.addKey('openai', 'fixture-decision-second-key');
+    await other.addKey('openai', 'fixture-decision-foreign-key');
+    const own = owner.view().connections;
+    const foreign = other.view().connections[0];
+    assert.equal(own.length, 2);
+    assert.equal(
+      (await owner.decisionCredential(own[0].id, 'openai')).key,
+      'fixture-decision-first-key',
+    );
+    assert.equal(
+      (await owner.decisionCredential(own[1].id, 'openai')).key,
+      'fixture-decision-second-key',
+    );
+    await assert.rejects(owner.decisionCredential(foreign.id, 'openai'), /unavailable/);
+    await assert.rejects(owner.decisionCredential(own[0].id, 'openrouter'), /unavailable/);
+    await f.database.query("UPDATE model_connections SET status='reconnect' WHERE id=$1", [
+      own[0].id,
+    ]);
+    await assert.rejects(owner.decisionCredential(own[0].id, 'openai'), /add it again/);
+  });
 
   function subscriptionCredential(expires = Date.now() + 3600000) {
     return {
@@ -5223,8 +5651,10 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     const f = await fixture(t);
     const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
     let smallAvailable = true;
+    let catalogCalls = 0;
     const backend = createPiModelBackend({
       fetch: async (_input, init) => {
+        catalogCalls++;
         const key = new Headers(init?.headers).get('authorization');
         const models =
           key === 'Bearer fixture-classification-main-only' || !smallAvailable
@@ -5246,6 +5676,24 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.equal(owner.hasClassificationModel(), true);
     const access = await owner.resolveClassification();
     assert.ok(access);
+    const callsBeforeView = catalogCalls;
+    assert.deepEqual(owner.classificationView(false), {
+      provider: access.provider,
+      model: access.definition.choice.id,
+      name: access.definition.choice.name,
+      available: true,
+    });
+    const auxiliary = await owner.resolve(true);
+    assert.deepEqual(owner.auxiliaryView(), {
+      provider: auxiliary.provider,
+      model: auxiliary.definition.choice.id,
+      name: auxiliary.definition.choice.name,
+      available: true,
+    });
+    assert.equal(catalogCalls, callsBeforeView);
+    assert.ok(
+      !JSON.stringify(owner.classificationView()).includes('fixture-classification-small-key'),
+    );
     assert.equal(access.provider, 'openai');
     assert.equal(access.definition.choice.id, 'gpt-6-luna');
     assert.equal(access.effort, 'off');
@@ -5261,6 +5709,8 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.equal(owner.hasClassificationModel(), false);
     assert.equal(await owner.resolveClassification(), undefined);
     assert.equal(owner.hasClassificationModel(true), true);
+    assert.equal(owner.classificationView(false).available, false);
+    assert.equal(owner.classificationView(true).model, 'gpt-6-luna');
     const trustModel = await owner.resolveClassification(true);
     assert.equal(trustModel?.definition.choice.id, 'gpt-6-luna');
     assert.deepEqual(await trustModel?.read(), {

@@ -55,6 +55,169 @@ import type { WorkspaceCommandRecord } from '../src/shared/execution.ts';
 import { Type } from '@sinclair/typebox';
 import { fakeComputer, fakeWorkspace, fakeExecution } from './runtime-fixtures.ts';
 
+test(
+  'assembled Decisions routes preserve defaults and route explicit evaluator connections without exposing failures',
+  {
+    skip: !process.env.TEST_DATABASE_URL,
+    timeout: 45_000,
+  },
+  async (t) => {
+    const { default: pg } = await import('pg');
+    const { runProcess, serviceEnvironment } = await import('../src/providers/process.ts');
+    const suffix = randomUUID().replaceAll('-', '').slice(0, 16);
+    const schema = `test_decisions_app_${suffix}`;
+    const bossSchema = `test_decisions_boss_${suffix}`;
+    const directory = await mkdtemp(join(tmpdir(), 'nod-decisions-application-'));
+    const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    t.after(async () => {
+      await admin.query(
+        `DROP SCHEMA IF EXISTS ${bossSchema} CASCADE; DROP SCHEMA ${schema} CASCADE`,
+      );
+      await admin.end();
+      await rm(directory, { recursive: true, force: true });
+    });
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 40_000,
+      env: {
+        ...serviceEnvironment(),
+        DOTENV_CONFIG_PATH: '/dev/null',
+        TEST_DATABASE_URL: process.env.TEST_DATABASE_URL,
+        NOD_TEST_DECISIONS_SCHEMA: schema,
+        NOD_TEST_DECISIONS_BOSS: bossSchema,
+        NOD_TEST_DECISIONS_ROOT: directory,
+      },
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      const database = new URL(process.env.TEST_DATABASE_URL);
+      database.searchParams.set('options', '-c search_path=' + process.env.NOD_TEST_DECISIONS_SCHEMA);
+      process.env.DATABASE_URL = database.href;
+      process.env.PGBOSS_SCHEMA = process.env.NOD_TEST_DECISIONS_BOSS;
+      process.env.NOD_DATA_ROOT = process.env.NOD_TEST_DECISIONS_ROOT;
+      process.env.NOD_ANALYTICS_ENABLED = 'false';
+      process.env.NOD_AUTH_TOKEN = 'synthetic-decisions-application-owner-token-0123456789';
+      const secret = 'fixture-private-decision-key-0123456789';
+      process.env.NOD_DECISION_FIXTURE_API_KEY = secret;
+      const requests = [];
+      let nativeFails = false;
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(String(input));
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        const key = new Headers(init?.headers).get('authorization');
+        requests.push({ path: url.pathname, model: body?.model, key });
+        if (url.pathname.endsWith('/models')) return Response.json({ data: url.hostname === '127.0.0.1'
+          ? [{ id: 'synthetic-main' }, { id: 'synthetic-judge' }]
+          : [{ id: 'gpt-6.1-sol' }, { id: 'gpt-6-luna' }] });
+        if (url.hostname === '127.0.0.1' && url.pathname.endsWith('/chat/completions')) {
+          assert.ok(['synthetic-main', 'synthetic-judge'].includes(body.model));
+          assert.equal(key, 'Bearer fixture-compatible-key');
+          const contents = JSON.stringify(body.messages);
+          const answer = contents.includes('access') && contents.includes('email') ? { access: false }
+            : { run: true, because: 'Create a private draft titled Sample.', source: 'message:0' };
+          return new Response('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: JSON.stringify(answer) }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 } }) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+        }
+        if (url.hostname === 'api.openai.com' && url.pathname === '/v1/decisions') {
+          assert.equal(key, 'Bearer fixture-second-native-key');
+          assert.equal(body.model, 'gpt-6-luna');
+          if (nativeFails) return Response.json({ error: { message: 'Synthetic evaluator capacity unavailable: ' + secret } }, { status: 503 });
+          return Response.json({ answers: body.questions.map((question) => ({ name: question.name, type: 'choice', choice: false, probabilities: [{ value: false, probability: 1 }, { value: true, probability: 0 }] })), usage: { input_tokens: 10, output_tokens: 1, cost: 0.00001 }, model: 'gpt-6-luna' });
+        }
+        throw new Error('Unexpected synthetic transport route: ' + url.origin + url.pathname);
+      };
+      const repo = process.cwd();
+      const { createApplication, createDefaultAdapters } = await import(repo + '/src/server/composition.ts');
+      const { pool } = await import(repo + '/src/server/db.ts');
+      const { port, ownerId } = await import(repo + '/src/server/config.ts');
+      const { accessCookie } = await import(repo + '/src/server/access.ts');
+      const { fakeComputer, fakeWorkspace } = await import(repo + '/tests/runtime-fixtures.ts');
+      const { createIntegrationFixture } = await import(repo + '/scripts/e2e-fixtures.ts');
+      const defaults = createDefaultAdapters({
+        LLM_PROVIDER: 'compatible', LLM_MODEL: 'synthetic-main',
+        OPENAI_COMPATIBLE_BASE_URL: 'http://127.0.0.1:1/v1',
+        OPENAI_COMPATIBLE_API_KEY: 'fixture-compatible-key',
+        OPENAI_API_KEY: 'fixture-first-native-key',
+        NOD_VAULT_KEY: Buffer.alloc(32, 7).toString('base64'),
+      });
+      const models = defaults.models;
+      let application;
+      try {
+        application = await createApplication({
+          ...defaults,
+          initialize: () => models.initialize(),
+          agent: { open: async () => { throw new Error('Protocol samples must not start an agent turn.'); }, dispose() {} },
+          computer: fakeComputer(), workspace: fakeWorkspace(),
+          integrations: createIntegrationFixture('http://localhost:4320').provider,
+          onboardingCurator: { id: 'synthetic-default-checker', configured: true, curate: async () => ({}) },
+          memoryCurator: { id: 'synthetic-memory-disabled', configured: false, curate: async () => ({}) },
+          speech: { id: 'synthetic-speech-disabled', configured: false, synthesize: async () => { throw new Error('Protocol samples must not synthesize speech.'); } },
+        }, { workers: false, channels: false });
+        const headers = { host: 'localhost:' + port, origin: 'http://localhost:' + port, cookie: accessCookie(port) + '=' + process.env.NOD_AUTH_TOKEN };
+        assert.equal((await application.app.inject({ method: 'GET', url: '/api/decisions', headers: { host: headers.host, origin: headers.origin } })).statusCode, 401);
+        const request = async (method, url, payload) => {
+          const response = await application.app.inject({ method, url, payload, headers });
+          assert.equal(response.statusCode, 200, response.body);
+          return response.json();
+        };
+        const connection = models.view().connections.find((row) => row.provider === 'compatible');
+        assert.ok(connection);
+        const selection = (id) => ({ connectionId: connection.id, modelId: id, effort: connection.models.find((model) => model.id === id).efforts[0] });
+        const main = selection('synthetic-main');
+        const judge = selection('synthetic-judge');
+        await models.select(main);
+        const count = requests.length;
+        let state = await request('GET', '/api/decisions');
+        assert.ok(state.purposes.every((entry) => entry.saved === null && entry.source === 'default'));
+        const empty = { trust: null, read_only: null, approval_reply: null, access: null };
+        state = await request('PUT', '/api/decisions', { revision: state.revision, settings: empty });
+        await request('GET', '/api/decisions');
+        assert.equal(requests.length, count);
+        assert.deepEqual(models.view().selection, main);
+        let settings = { ...empty, trust: { kind: 'llm', selection: judge }, access: { kind: 'llm', selection: main } };
+        state = await request('PUT', '/api/decisions', { revision: state.revision, settings });
+        assert.equal(requests.length, count);
+        assert.equal((await request('POST', '/api/decisions/test', { purpose: 'trust', fixture: 'covered-action' })).matched, true);
+        assert.equal(requests.at(-1).model, 'synthetic-judge');
+        assert.equal((await request('POST', '/api/decisions/test', { purpose: 'access', fixture: 'ordinary-email' })).matched, true);
+        assert.equal(requests.at(-1).model, 'synthetic-main');
+        assert.deepEqual(models.view().selection, main);
+        const secondId = await models.addKey('openai', 'fixture-second-native-key');
+        await models.select(main);
+        const beforeNativeSave = requests.length;
+        settings = { ...settings, access: { kind: 'native', evaluator: 'gpt-openai', connectionId: secondId } };
+        state = await request('PUT', '/api/decisions', { revision: state.revision, settings });
+        await request('GET', '/api/decisions');
+        assert.equal(requests.length, beforeNativeSave);
+        assert.equal((await request('POST', '/api/decisions/test', { purpose: 'access', fixture: 'ordinary-email' })).matched, true);
+        assert.equal(requests.at(-1).key, 'Bearer fixture-second-native-key');
+        assert.equal((await request('POST', '/api/decisions/test', { purpose: 'trust', fixture: 'covered-action' })).matched, true);
+        assert.equal(requests.at(-1).model, 'synthetic-judge');
+        nativeFails = true;
+        const failure = await application.app.inject({ method: 'POST', url: '/api/decisions/test', headers, payload: { purpose: 'access', fixture: 'ordinary-email' } });
+        assert.equal(failure.statusCode, 502, failure.body);
+        assert.match(failure.body, /503/);
+        assert.match(failure.body, /Synthetic evaluator capacity unavailable/);
+        assert.ok(!failure.body.includes(secret));
+        assert.ok(!failure.body.includes('fixture-second-native-key'));
+        const rows = (await pool.query("SELECT details->>'operation' AS purpose FROM model_usage WHERE owner_id=$1", [ownerId])).rows;
+        assert.equal(rows.filter((row) => row.purpose === 'trust').length, 2);
+        assert.equal(rows.filter((row) => row.purpose === 'access').length, 3);
+        assert.equal(rows.length, 5);
+        assert.deepEqual(models.view().selection, main);
+        const final = await request('GET', '/api/decisions');
+        assert.deepEqual(final.purposes.find((entry) => entry.purpose === 'trust').saved, settings.trust);
+        assert.deepEqual(final.purposes.find((entry) => entry.purpose === 'access').saved, settings.access);
+        assert.ok(!JSON.stringify(final).includes(secret));
+        assert.ok(!JSON.stringify(final).includes('fixture-second-native-key'));
+      } finally {
+        await application?.app.close();
+        await pool.end();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
+  },
+);
+
 // Pi sessions: credential pause and resume, native tools only via the sandbox.
 
 const sandbox = {

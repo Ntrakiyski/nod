@@ -136,6 +136,13 @@ import { createApprovals, turnOrigin } from './approvals.ts';
 import { createCommunication, publicText } from './communication.ts';
 import { logFailure } from './failure-log.ts';
 import { createTrust } from './trust.ts';
+import { createPolicies, PolicyError } from './policies.ts';
+import { createDecisionSettings } from './decision-settings.ts';
+import {
+  nativeDecisionModels,
+  type DecisionPurpose,
+  type DecisionSetting,
+} from '../shared/decisions.ts';
 import { untrustedBlock } from '../shared/untrusted.ts';
 import { createProactivity } from './proactivity.ts';
 import {
@@ -271,6 +278,14 @@ export interface ApplicationAdapters {
   trustModel?: 'selected' | 'llm' | 'decision';
   trustDecisions?: DecisionModel;
   trustCurator?: MemoryCurator;
+  decisionEvaluators?: {
+    typesafeConfigured(): boolean;
+    llm(selection: ModelSelection, purpose: DecisionPurpose): Promise<MemoryCurator>;
+    native(
+      setting: Extract<DecisionSetting, { kind: 'native' }>,
+      purpose: DecisionPurpose,
+    ): DecisionModel;
+  };
   messaging?: MessagingTransport;
   linkPreviews?: LinkPreviewProvider;
   flights?: FlightSearch;
@@ -618,6 +633,52 @@ export function createDefaultAdapters(
     decisions,
     trustModel,
     trustDecisions,
+    decisionEvaluators: {
+      typesafeConfigured: () => Boolean(env.TYPESAFE_API_KEY?.trim()),
+      llm: async (selection) => {
+        const access = await models.resolve(false, selection);
+        return createPiMemoryCurator({
+          provider: access.provider,
+          resolve: async () => access,
+          configured: () => true,
+          traces: captureOnly,
+        });
+      },
+      native: (setting, purpose) => {
+        const evaluator = nativeDecisionModels.find((entry) => entry.id === setting.evaluator)!;
+        return createDecisionModel({
+          purpose,
+          configured: () => true,
+          reserve: (maximumUsd) => models.reserve(maximumUsd),
+          resolve: async (signal) => {
+            if (evaluator.provider === 'typesafe') {
+              const key = env.TYPESAFE_API_KEY?.trim();
+              if (!key) throw new Error('The saved TypeSafe evaluator is no longer configured.');
+              return { provider: 'typesafe', key, model: evaluator.model };
+            }
+            if (!setting.connectionId)
+              throw new Error('The saved decision connection is unavailable.');
+            const credential = await models.decisionCredential(
+              setting.connectionId,
+              evaluator.provider,
+            );
+            if (
+              evaluator.provider === 'openrouter' &&
+              !(await decisionCatalog(credential.key, signal)).has(evaluator.model)
+            )
+              throw new Error(
+                'The saved decision model is not available on this OpenRouter connection.',
+              );
+            return {
+              provider: evaluator.provider,
+              key: credential.key,
+              region: credential.region,
+              model: evaluator.model,
+            };
+          },
+        });
+      },
+    },
     messagingSetup: {
       verifier: createChatSdkSetupVerifier(),
       managed: managedChannelEnvironment(env),
@@ -892,7 +953,116 @@ async function initializeApplication(
       ? onboardingCurator.curate({ task: 'review', instructions, input, responseSchema }, signal)
       : undefined;
   };
-  const mailCheck = createMailCheck({ curator, decisions });
+  const trustCurator =
+    (adapters.trustModel ?? 'selected') === 'selected'
+      ? onboardingCurator
+      : adapters.trustCurator
+        ? ledger.curator(adapters.trustCurator)
+        : adapters.classificationCurator
+          ? ledger.curator(adapters.classificationCurator)
+          : curator;
+  const trustReview: ModelReview = async (
+    instructions,
+    input,
+    signal,
+    question,
+    responseSchema,
+  ) => {
+    if (question) {
+      const values = question.choices.map(({ value }) => JSON.stringify(value)).join(', ');
+      instructions +=
+        question.name === 'retiredReply' || question.name === 'repeatedAction'
+          ? `\nReply with only JSON containing exactly two properties: ${JSON.stringify(question.name)} set to one of ${values}, and "probability" set to a number from 0 to 1 expressing confidence in that label.`
+          : `\nReply with only JSON with one property, ${JSON.stringify(question.name)}. Its value must be one of: ${values}.`;
+    }
+    return trustCurator.configured
+      ? trustCurator.curate({ task: 'review', instructions, input, responseSchema }, signal)
+      : undefined;
+  };
+  const trustDecisions =
+    adapters.trustModel === 'decision' && adapters.trustDecisions
+      ? ledger.decisions(adapters.trustDecisions)
+      : undefined;
+  const decisionSettings = createDecisionSettings({
+    database: pool,
+    ownerId,
+    run: (work) => ledger.forOwner(work),
+    typesafeConfigured: () => adapters.decisionEvaluators?.typesafeConfigured() ?? false,
+    defaultView: (purpose) => {
+      const selected = adapters.models?.current ?? adapters.model;
+      const small = adapters.models?.classificationView(true);
+      const background = adapters.models?.auxiliaryView();
+      return {
+        effective:
+          purpose === 'access'
+            ? decisions?.configured
+              ? 'Default native access evaluator; chosen before the request'
+              : background?.available
+                ? `${background.provider} · ${background.name}`
+                : 'Existing background access checker'
+            : adapters.trustModel === 'decision'
+              ? 'Default decision-service candidates, otherwise the configured small Trust model'
+              : (adapters.trustModel ?? 'selected') === 'selected'
+                ? `${selected.provider} · ${selected.name} · check effort`
+                : small?.available
+                  ? `${small.provider} · ${small.name}`
+                  : 'Configured small Trust model',
+        available:
+          purpose === 'access'
+            ? Boolean(decisions?.configured || curator.configured)
+            : Boolean(trustDecisions?.configured || trustCurator.configured),
+        reason:
+          'Default routing is unchanged. Availability is configuration, not a successful provider check. Prices depend on the resolved model.',
+      };
+    },
+    defaults: (purpose) =>
+      purpose === 'access'
+        ? {
+            review: async (instructions, input, signal, _question, responseSchema) =>
+              curator.curate({ task: 'access', instructions, input, responseSchema }, signal),
+            decisions,
+          }
+        : { review: trustReview, decisions: trustDecisions },
+    llm: async (selection, purpose) => {
+      if (!adapters.decisionEvaluators)
+        throw new Error('Explicit decision evaluators are unavailable in this runtime.');
+      const selected = ledger.curator(
+        await adapters.decisionEvaluators.llm(selection, purpose),
+        purpose,
+      );
+      return async (instructions, input, signal, question, responseSchema) => {
+        if (question) {
+          const values = question.choices.map(({ value }) => JSON.stringify(value)).join(', ');
+          instructions +=
+            question.name === 'retiredReply' || question.name === 'repeatedAction'
+              ? `\nReply with only JSON containing ${JSON.stringify(question.name)} set to one of ${values}, and "probability" from 0 to 1.`
+              : `\nReply with only JSON containing ${JSON.stringify(question.name)} set to one of ${values}.`;
+        }
+        return selected.curate(
+          { task: purpose === 'access' ? 'access' : 'review', instructions, input, responseSchema },
+          signal,
+        );
+      };
+    },
+    native: async (setting, purpose) => {
+      if (!adapters.decisionEvaluators)
+        throw new Error('Explicit decision evaluators are unavailable in this runtime.');
+      return ledger.decisions(adapters.decisionEvaluators.native(setting, purpose), purpose);
+    },
+    safeError: (error) => {
+      const failure = error as { statusCode?: unknown; status?: unknown } | null;
+      const status = failure?.statusCode ?? failure?.status;
+      const http =
+        typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599
+          ? `HTTP ${status}: `
+          : '';
+      return createErrorRedactor(secrets)(
+        `${http}${error instanceof Error ? error.message : String(error)}`,
+      );
+    },
+  });
+  await decisionSettings.initialize();
+  const mailCheck = createMailCheck({ curator, decisions, resolve: decisionSettings.resolve });
   const skillLibrary = createSkillLibrary(
     [
       fileURLToPath(new URL('../runtime/skills/', import.meta.url)),
@@ -1402,9 +1572,13 @@ async function initializeApplication(
   let vault!: Awaited<ReturnType<typeof createVault>>;
   let vaultAccess!: Awaited<ReturnType<typeof createVaultAccess>>;
   let payments!: Awaited<ReturnType<typeof createPayments>>;
+  const policies = await createPolicies({ pool, ownerId, refresh });
   const previews = adapters.linkPreviews;
   const icon = previews ? cachedIcons((origin) => previews.icon(origin)) : undefined;
-  const computerUse = createComputerUse(pool, ownerId, { desktop: adapters.desktop });
+  const computerUse = createComputerUse(pool, ownerId, {
+    desktop: adapters.desktop,
+    policy: policies.assertDispatch,
+  });
   const localFiles = createLocalFiles(pool, ownerId, {
     dataRoot,
     home: adapters.localFilesHome,
@@ -1424,6 +1598,16 @@ async function initializeApplication(
     return preparationBlocked();
   };
   const integrations = await createIntegrations(pool, {
+    policy: async (turn, action, args, dispatch, confirmed) => {
+      if (turn) {
+        if (dispatch) await policies.assertDispatch(turn, action, args, confirmed);
+        else await policies.check(turn, action, args);
+      } else if ((await policies.global(action, args)).effect !== 'allow') {
+        throw new PolicyError(
+          'Your Policies restrict this unattended action. No request was sent.',
+        );
+      }
+    },
     localFiles,
     mailCheck: async (...args) => {
       const pause = await preparationPause();
@@ -1466,6 +1650,7 @@ async function initializeApplication(
   });
   await scheduleIdeas.initialize();
   vault = await createVault(pool, {
+    policy: policies.assertDispatch,
     signal: closing.signal,
     analytics: captureAnalytics,
     keyStore: adapters.keyStore,
@@ -1511,7 +1696,7 @@ async function initializeApplication(
   };
   const replayBrowserStep = async (
     args: Record<string, unknown>,
-    provenance: { threadId: string; turnId: string; signal?: AbortSignal },
+    provenance: { threadId: string; turnId: string; signal?: AbortSignal; confirmed?: true },
   ) => {
     const command = args.command as Omit<BrowserAction, 'action'> & {
       action: BrowserAction['action'] | 'upload';
@@ -1549,6 +1734,11 @@ async function initializeApplication(
     )
       throw notRun();
     if (provenance.signal?.aborted) throw notRun();
+    const uploadBytes =
+      command.action === 'upload'
+        ? await workspace.readArtifact(provenance.threadId, String(command.path), fileBytes)
+        : undefined;
+    await policies.assertDispatch(provenance, 'NOD_browser', args, provenance.confirmed);
     try {
       const page =
         command.action === 'upload'
@@ -1557,11 +1747,7 @@ async function initializeApplication(
               {
                 selector: String(command.selector),
                 name: basename(String(command.path)),
-                bytes: await workspace.readArtifact(
-                  provenance.threadId,
-                  String(command.path),
-                  fileBytes,
-                ),
+                bytes: uploadBytes!,
                 expectOrigin,
                 expectUrl: String(args.page),
                 ...(args.target ? { expectTarget: String(args.target) } : {}),
@@ -1605,6 +1791,12 @@ async function initializeApplication(
   });
   const approvals = await createApprovals(
     async (action, args, provenance) => {
+      await policies.assertDispatch(
+        { threadId: provenance.threadId, turnId: provenance.turnId },
+        action,
+        args,
+        provenance.confirmed,
+      );
       if (
         action !== 'NOD_read_source' &&
         (
@@ -1626,6 +1818,7 @@ async function initializeApplication(
           action,
           args,
           provenance.signal,
+          provenance.confirmed === true,
         );
         await ledger.action(
           provenance.turnId,
@@ -1722,7 +1915,16 @@ async function initializeApplication(
                             await approvalTargets.verifyConfirmedTarget(action, args, provenance);
                           const ready = hasWorkspaceFiles(args)
                             ? await integrations
-                                .prepare(ownerId, action, args, turn, provenance.signal)
+                                .prepare(
+                                  ownerId,
+                                  action,
+                                  args,
+                                  turn,
+                                  provenance.signal,
+                                  false,
+                                  undefined,
+                                  provenance.confirmed,
+                                )
                                 .catch((error: unknown) => {
                                   throw Object.assign(
                                     error instanceof Error ? error : new Error(String(error)),
@@ -1738,6 +1940,7 @@ async function initializeApplication(
                             provenance.signal,
                             verifiedBinding,
                             validateCalendar,
+                            provenance.confirmed,
                           );
                           await ledger.action(
                             provenance.turnId,
@@ -1770,7 +1973,7 @@ async function initializeApplication(
         );
       return result;
     },
-    async (action, args, expectedRevision, client) => {
+    async (action, args, expectedRevision, client, context) => {
       if (
         ['NOD_browser', 'NOD_vault_allow', 'NOD_bug_report_send', 'NOD_workspace_command'].includes(
           action,
@@ -1790,13 +1993,24 @@ async function initializeApplication(
             statusCode: 409,
           });
         await personal.validateReview(action.slice('NOD_'.length), args, expectedRevision, client);
-      } else await integrations.prepare(ownerId, action, args, undefined, undefined, false, client);
+      } else
+        await integrations.prepare(
+          ownerId,
+          action,
+          args,
+          context.turn,
+          undefined,
+          true,
+          client,
+          context.confirmed,
+        );
     },
     (reply, signal) => ledger.forOwner(() => trust.answer(reply, signal)),
     communication.describe,
     captureAnalytics,
     createErrorRedactor(secrets),
     (input, signal) => ledger.forOwner(() => trust.classifyRepeatedAction(input, signal)),
+    policies,
   );
   retireScheduleConfirmations = approvals.retireScheduleConfirmations;
   const reactions = createAgentReactionService({
@@ -2044,32 +2258,13 @@ async function initializeApplication(
       return { question: result[appConfirmation] };
     return { reason: 'allowed', basis: { kind: 'approved' } };
   }
-  const trustCurator =
-    (adapters.trustModel ?? 'selected') === 'selected'
-      ? onboardingCurator
-      : adapters.trustCurator
-        ? ledger.curator(adapters.trustCurator)
-        : adapters.classificationCurator
-          ? ledger.curator(adapters.classificationCurator)
-          : curator;
   trust = createTrust({
     pool,
     ownerId,
-    review: async (instructions, input, signal, question, responseSchema) => {
-      if (question) {
-        const values = question.choices.map(({ value }) => JSON.stringify(value)).join(', ');
-        instructions +=
-          question.name === 'retiredReply' || question.name === 'repeatedAction'
-            ? `\nReply with only JSON containing exactly two properties: ${JSON.stringify(question.name)} set to one of ${values}, and "probability" set to a number from 0 to 1 expressing confidence in that label.`
-            : `\nReply with only JSON with one property, ${JSON.stringify(question.name)}. Its value must be one of: ${values}.`;
-      }
-      return trustCurator.configured
-        ? trustCurator.curate({ task: 'review', instructions, input, responseSchema }, signal)
-        : undefined;
-    },
-    ...(adapters.trustModel === 'decision' && adapters.trustDecisions
-      ? { decisions: ledger.decisions(adapters.trustDecisions) }
-      : {}),
+    policies,
+    review: trustReview,
+    decisions: trustDecisions,
+    resolve: decisionSettings.resolve,
   });
   const observations = createObservationSources(
     [
@@ -2137,6 +2332,7 @@ async function initializeApplication(
   privateReady = true;
   vaultAccess = await createVaultAccess(pool, {
     ownerId,
+    policy: policies.check,
     check: trust.check,
     refresh,
   });
@@ -2150,6 +2346,10 @@ async function initializeApplication(
   });
   payments = await createPayments(pool, {
     ownerId,
+    policy: async (turn, action, args, confirmed) => {
+      if (confirmed) await policies.assertDispatch(turn, action, args, true);
+      else await policies.check(turn, action, args);
+    },
     analytics: captureAnalytics,
     present: (turn, input) =>
       communication.presentPayment(turn.threadId, input, undefined, turn.turnId),
@@ -2439,6 +2639,25 @@ async function initializeApplication(
             .catch((cleanup) => logFailure('connection_abandon', cleanup));
           throw error;
         }
+      },
+      browserPolicy: async (turn, request, signal) => {
+        signal.throwIfAborted();
+        const unknown = ['tab_switch', 'tab_list', 'back', 'forward'].includes(request.step.action);
+        const website = unknown
+          ? undefined
+          : ['open', 'download'].includes(request.step.action) &&
+              'url' in request.step &&
+              typeof request.step.url === 'string'
+            ? request.step.url
+            : request.page?.url;
+        const result = await policies.browser(turn, {
+          ...(website ? { website } : {}),
+          step: request.step.action,
+        });
+        if (result.effect === 'ask' && !request.requiresTrust)
+          throw new PolicyError(
+            'Your Policies require confirmation for this browser operation, which cannot ask here. No browser command was sent.',
+          );
       },
       browserStep: async (turn, request, signal, admit) => {
         const args = browserStepArgs(request);
@@ -2893,6 +3112,8 @@ async function initializeApplication(
     },
   }).register(app);
   ledger.registerRoutes(app);
+  policies.registerRoutes(app);
+  decisionSettings.registerRoutes(app);
   activityLog.registerRoutes(app);
   registerSpeechSettings(app, {
     speech,

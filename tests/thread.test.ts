@@ -61,6 +61,216 @@ import { suggestedTaskStatus } from '../src/web/lib/chat-messages.ts';
 import { moreIdeasLine } from '../src/shared/sender-apps.ts';
 import { appPagePath, taskPath } from '../src/shared/app-links.ts';
 import { taskNext } from '../src/shared/task-status.ts';
+import { createPolicies, PolicyError } from '../src/server/policies.ts';
+import type { PolicyRule } from '../src/shared/policies.ts';
+
+test(
+  'Policies persist owner-scoped revisions and resolve restrictions from the persisted turn bot',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const schema = `test_policies_${randomUUID().replaceAll('-', '')}`;
+    const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const pool = new pg.Pool({
+      connectionString: process.env.TEST_DATABASE_URL,
+      options: `-c search_path=${schema}`,
+    });
+    const app = Fastify();
+    t.after(async () => {
+      await app.close();
+      await pool.end();
+      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.end();
+    });
+    await pool.query(`CREATE TABLE bots(id uuid PRIMARY KEY,owner_id text,archived_at timestamptz);
+      CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,bot_id uuid);
+      CREATE TABLE app_connections(id uuid PRIMARY KEY,owner_id text);
+      CREATE TABLE discovered_connections(id uuid PRIMARY KEY,owner_id text,paths jsonb)`);
+    const ownerId = 'synthetic-policy-owner';
+    const otherOwner = 'synthetic-policy-other-owner';
+    const policies = await createPolicies({ pool, ownerId });
+    const foreign = await createPolicies({ pool, ownerId: otherOwner });
+    policies.registerRoutes(app);
+    const bot = randomUUID();
+    const otherBot = randomUUID();
+    const turn = { threadId: randomUUID(), turnId: randomUUID() };
+    const chat = { threadId: turn.threadId, turnId: randomUUID() };
+    const foreignTurn = { threadId: turn.threadId, turnId: randomUUID() };
+    await pool.query('INSERT INTO bots(id,owner_id) VALUES($1,$3),($2,$4)', [
+      bot,
+      otherBot,
+      ownerId,
+      otherOwner,
+    ]);
+    await pool.query(
+      'INSERT INTO turns(id,owner_id,bot_id) VALUES($1,$4,$5),($2,$4,NULL),($3,$6,$7)',
+      [turn.turnId, chat.turnId, foreignTurn.turnId, ownerId, bot, otherOwner, otherBot],
+    );
+    const rule = (effect: PolicyRule['effect'], botId?: string): PolicyRule => ({
+      id: randomUUID(),
+      name: 'Synthetic policy',
+      effect,
+      enabled: true,
+      ...(botId ? { botId } : {}),
+      match: { action: 'GMAIL_*' },
+    });
+    const save = async (rules: PolicyRule[]) =>
+      policies.save({ ...(await policies.read()), rules });
+
+    await t.test(
+      'deny outranks ask and bot allow regardless of order or caller scope claims',
+      async () => {
+        const allow = rule('allow', bot);
+        const ask = rule('ask');
+        const deny = rule('deny');
+        for (const rules of [
+          [allow, ask, deny],
+          [deny, allow, ask],
+          [ask, deny, allow],
+        ]) {
+          await save(rules);
+          await assert.rejects(
+            policies.check(turn, 'GMAIL_SEND_EMAIL', { botId: otherBot }),
+            PolicyError,
+          );
+          assert.deepEqual(await policies.global('GMAIL_SEND_EMAIL', {}), {
+            effect: 'deny',
+            ruleIds: [deny.id],
+          });
+        }
+        await save([allow, ask]);
+        assert.deepEqual(await policies.check(turn, 'GMAIL_SEND_EMAIL', {}), {
+          effect: 'ask',
+          ruleIds: [ask.id],
+        });
+        await save([rule('deny', bot)]);
+        await assert.rejects(
+          policies.check({ ...turn, threadId: randomUUID() }, 'GMAIL_SEND_EMAIL', {
+            botId: otherBot,
+          }),
+          PolicyError,
+        );
+        assert.equal(
+          (await policies.check(chat, 'GMAIL_SEND_EMAIL', { botId: bot, turnId: turn.turnId }))
+            .effect,
+          'allow',
+        );
+        assert.equal((await policies.global('GMAIL_SEND_EMAIL', { botId: bot })).effect, 'allow');
+        await assert.rejects(policies.check(foreignTurn, 'GMAIL_SEND_EMAIL', {}), PolicyError);
+        await assert.rejects(
+          policies.check({ ...turn, turnId: randomUUID() }, 'GMAIL_SEND_EMAIL', {}),
+          PolicyError,
+        );
+        await pool.query('UPDATE bots SET archived_at=now() WHERE id=$1', [bot]);
+        await assert.rejects(policies.check(turn, 'UNMATCHED_ACTION', {}), PolicyError);
+        await pool.query('DELETE FROM bots WHERE id=$1', [bot]);
+        await assert.rejects(policies.check(turn, 'UNMATCHED_ACTION', {}), PolicyError);
+        await pool.query('INSERT INTO bots(id,owner_id) VALUES($1,$2)', [bot, ownerId]);
+      },
+    );
+
+    await t.test(
+      'saved revisions survive restart, isolate owners and reject stale concurrent writes',
+      async () => {
+        const saved = await save([rule('ask')]);
+        const restarted = await createPolicies({ pool, ownerId });
+        assert.deepEqual(await restarted.read(), saved);
+        assert.deepEqual(await foreign.read(), { revision: 0, rules: [] });
+        await foreign.save({ revision: 0, rules: [rule('deny')] });
+        assert.deepEqual(await restarted.read(), saved);
+        const writes = await Promise.allSettled([
+          policies.save({ revision: saved.revision, rules: [rule('allow')] }),
+          restarted.save({ revision: saved.revision, rules: [rule('deny')] }),
+        ]);
+        assert.equal(writes.filter((result) => result.status === 'fulfilled').length, 1);
+        const conflict = writes.find((result) => result.status === 'rejected');
+        assert.equal(conflict?.reason.statusCode, 409);
+        const response = await app.inject({ method: 'PUT', url: '/api/policies', payload: saved });
+        assert.equal(response.statusCode, 409);
+        assert.deepEqual((await app.inject('/api/policies')).json(), await restarted.read());
+      },
+    );
+
+    await t.test(
+      'invalid, oversized and foreign policy references cannot change saved restrictions',
+      async () => {
+        const connection = randomUUID();
+        const otherConnection = randomUUID();
+        const path = randomUUID();
+        const otherPath = randomUUID();
+        await pool.query('INSERT INTO app_connections(id,owner_id) VALUES($1,$2)', [
+          otherConnection,
+          otherOwner,
+        ]);
+        await pool.query('INSERT INTO discovered_connections(id,owner_id,paths) VALUES($1,$2,$3)', [
+          connection,
+          ownerId,
+          JSON.stringify([{ id: path }]),
+        ]);
+        const base = await save([
+          {
+            ...rule('deny'),
+            match: { action: 'CONNECTED_*', connectionId: connection, pathId: path },
+          },
+        ]);
+        for (const input of [
+          { ...base, bypass: true },
+          { ...base, revision: -1 },
+          { ...base, rules: Array.from({ length: 201 }, () => rule('allow')) },
+          { ...base, rules: [{ ...rule('allow'), name: 'x'.repeat(121) }] },
+          { ...base, rules: [{ ...rule('allow'), trusted: true }] },
+          { ...base, rules: [{ ...rule('allow'), match: { action: 'GMAIL_*_SEND' } }] },
+          { ...base, rules: [{ ...rule('allow'), match: { action: '*', host: 'x'.repeat(254) } }] },
+          { ...base, rules: [{ ...rule('allow'), match: { action: '*', tool: 'x'.repeat(201) } }] },
+          { ...base, rules: [{ ...rule('allow'), match: { action: '*', pathId: path } }] },
+          {
+            ...base,
+            rules: [{ ...rule('allow'), match: { action: '*', connectionId: 'not-an-id' } }],
+          },
+          { ...base, rules: [base.rules[0], base.rules[0]] },
+        ]) {
+          await assert.rejects(policies.save(input));
+          assert.deepEqual(await policies.read(), base);
+        }
+        for (const restricted of [
+          { ...rule('allow'), botId: otherBot },
+          { ...rule('allow'), match: { action: '*', connectionId: otherConnection } },
+          { ...rule('allow'), match: { action: '*', connectionId: connection, pathId: otherPath } },
+        ]) {
+          await assert.rejects(policies.save({ revision: base.revision, rules: [restricted] }), {
+            statusCode: 404,
+          });
+          assert.deepEqual(await policies.read(), base);
+        }
+        const preview = await app.inject({
+          method: 'POST',
+          url: '/api/policies/preview',
+          payload: { botId: otherBot, descriptor: { action: 'CONNECTED_HTTP' } },
+        });
+        assert.equal(preview.statusCode, 404);
+        assert.deepEqual(await policies.read(), base);
+        await assert.rejects(
+          policies.check(chat, 'CONNECTED_HTTP', { connectionId: connection, pathId: path }),
+          PolicyError,
+        );
+        assert.equal(
+          (
+            await policies.check(chat, 'CONNECTED_HTTP', {
+              connectionId: connection,
+              pathId: otherPath,
+            })
+          ).effect,
+          'allow',
+        );
+        await pool.query('UPDATE bots SET archived_at=now() WHERE id=$1', [bot]);
+        await assert.rejects(
+          policies.save({ revision: base.revision, rules: [rule('allow', bot)] }),
+          { statusCode: 404 },
+        );
+      },
+    );
+  },
+);
 
 test(
   'one thread runs every turn in order on the same session and workspace',

@@ -55,6 +55,16 @@ export interface BrowserStep {
   subagent: boolean;
 }
 
+export interface BrowserPolicyStep {
+  requiresTrust: boolean;
+  step:
+    | BrowserStep['step']
+    | { action: 'screenshot' | 'share_screenshot' | 'handoff'; name?: string; text?: string }
+    | { action: 'download'; selector?: string; url?: string; name?: string };
+  page?: Pick<BrowserPage, 'origin' | 'url'>;
+  subagent: boolean;
+}
+
 interface MessageAttachment {
   name: string;
   mimeType: string;
@@ -223,6 +233,7 @@ export interface RuntimeContext {
     query?: string,
     connectionId?: string,
   ): Promise<unknown>;
+  browserPolicy?(request: BrowserPolicyStep): Promise<void>;
   browserStep?(
     request: BrowserStep,
     admit?: (asks: boolean, read?: boolean) => Promise<void>,
