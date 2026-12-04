@@ -1348,6 +1348,49 @@ export async function restartChatContext(threadId: string, turnId: string) {
   return { ok: true };
 }
 
+export async function archiveTodaysMessages(
+  expectedThreadId: string,
+  timeZone: string,
+  botId?: string,
+) {
+  return transaction(async (client) => {
+    const thread = await lockThread(client);
+    if (thread.id !== expectedThreadId)
+      throw httpError('This conversation changed. Reload it before archiving messages.');
+    if (
+      botId &&
+      !(
+        await client.query(
+          'SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL',
+          [botId, ownerId],
+        )
+      ).rowCount
+    )
+      throw httpError('This bot was removed.', 404);
+    const scope = [ownerId, thread.id, botId ?? null];
+    const active = await client.query(
+      `SELECT 1 FROM turns u
+       WHERE u.owner_id=$1 AND u.thread_id=$2 AND u.bot_id IS NOT DISTINCT FROM $3::uuid
+         AND (u.status IN ('queued','running') OR (u.status='waiting' AND NOT ${laterSupersedingTurnSql}))
+       LIMIT 1`,
+      scope,
+    );
+    if (active.rowCount)
+      throw httpError('Finish or stop this chat’s active work before archiving today’s messages.');
+    const archived = await client.query(
+      `WITH day AS (SELECT date_trunc('day',now() AT TIME ZONE $4) AS start)
+       UPDATE messages SET hidden_at=now(),archived_at=now() FROM day
+       WHERE owner_id=$1 AND thread_id=$2 AND bot_id IS NOT DISTINCT FROM $3::uuid
+         AND hidden_at IS NULL
+         AND created_at>=day.start AT TIME ZONE $4
+         AND created_at<(day.start + interval '1 day') AT TIME ZONE $4`,
+      [...scope, timeZone],
+    );
+    afterCommit(client, refresh);
+    return { archived: archived.rowCount ?? 0 };
+  }, pool);
+}
+
 export const chatClearedMessage =
   'Started a fresh chat. Your tasks, files, accounts and memory are still here. Previous messages are available in search.';
 

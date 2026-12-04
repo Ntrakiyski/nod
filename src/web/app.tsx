@@ -42,7 +42,8 @@ import { AccountSettings, isSettingsPage, settingsSections } from './components/
 import { capturePageview } from './lib/analytics';
 import type { AccountControls, AccountTab } from './components/account-menu';
 import { usePageData } from './hooks/use-page-data';
-import { resolveBrowserRegion, setDateFormat } from './lib/date-format';
+import { resolveBrowserRegion, setDateFormat, useDateFormat } from './lib/date-format';
+import { post } from './lib/api';
 import { useBrowserTimeZone } from './hooks/use-browser-time-zone';
 import { finishOnboarding } from './lib/onboarding';
 import {
@@ -120,6 +121,21 @@ function Workspace({
     session.user!.id,
   );
   const unread = useChatUnread(session.user!.id, state);
+  const { timeZone } = useDateFormat();
+  const [archiveRevision, setArchiveRevision] = useState<Record<string, number>>({});
+  async function archiveToday(botId?: string) {
+    const result = await post<{ archived: number }>('/api/conversation/archive-today', {
+      threadId: state?.threadId,
+      botId,
+      timeZone,
+    });
+    if (result.archived) {
+      await refresh();
+      const chatId = botId ?? 'main';
+      setArchiveRevision((current) => ({ ...current, [chatId]: (current[chatId] ?? 0) + 1 }));
+    }
+    return result.archived;
+  }
   useBrowserNotifications(session.user!.id, state);
   useSleepNotice(Boolean(state?.sleepNotice));
   useSavedDateFormat();
@@ -286,6 +302,7 @@ function Workspace({
               unread={(bot) => chatUnread(bot, chatCursors)}
               onNavigate={navigate}
               onSettings={() => navigate(lastSettings.current)}
+              onArchive={state && connected ? archiveToday : undefined}
             />
           }
           panelHidden={panelHidden}
@@ -305,6 +322,7 @@ function Workspace({
                 {state && <ChatTop toolsRef={setMainTools} />}
                 {state ? (
                   <Chat
+                    key={archiveRevision.main}
                     turnTraces={session.capabilities.turnTraces === true}
                     onReset={
                       session.capabilities.turnTraces === true
@@ -343,7 +361,7 @@ function Workspace({
               </div>
               {openBot && state && (
                 <BotChat
-                  key={openBot.id}
+                  key={`${openBot.id}:${archiveRevision[openBot.id] ?? 0}`}
                   bot={openBot}
                   focusMessageId={botFocus?.botId === openBot.id ? botFocus.messageId : undefined}
                   focusTaskId={botFocus?.botId === openBot.id ? botFocus.taskId : undefined}

@@ -34,6 +34,7 @@ import {
   abortTurns,
   activeHandoffSql,
   activeThread,
+  archiveTodaysMessages,
   cancelTurns,
   chatRecovery,
   lockThread,
@@ -81,7 +82,7 @@ const messageFields = `m.id,m.role,m.text,m.bot_id AS "botId",CASE WHEN m.role='
  (m.role='user' AND (m.approval_answer IS NOT NULL OR (m.question_answer IS NOT NULL AND m.text<>'' AND jsonb_array_length(m.attachments)=0))) AS "cardAnswer",
  (m.role='user' AND m.card_choice) AS "cardChoice",
  CASE WHEN m.role='assistant' AND m.answer_choices IS NOT NULL THEN (SELECT json_build_object('answer',a.question_answer,'text',a.text) FROM messages a
-   WHERE a.reply_to_message_id=m.id AND a.owner_id=m.owner_id AND a.role='user' AND a.question_answer IS NOT NULL AND a.text<>'' AND jsonb_array_length(a.attachments)=0 ORDER BY a.created_at,a.id LIMIT 1) END AS "choiceAnswer",
+   WHERE a.reply_to_message_id=m.id AND a.owner_id=m.owner_id AND a.role='user' AND a.hidden_at IS NULL AND a.question_answer IS NOT NULL AND a.text<>'' AND jsonb_array_length(a.attachments)=0 ORDER BY a.created_at,a.id LIMIT 1) END AS "choiceAnswer",
  CASE WHEN m.role='assistant' THEN (SELECT json_build_object('id',ci.id,'status',ci.status,'selectedOptionIds',ci.selected_option_ids,'validUntil',ci.valid_until) FROM card_interactions ci
    WHERE ci.message_id=m.id AND ci.owner_id=m.owner_id ORDER BY ci.created_at DESC LIMIT 1) END AS "interaction",
  (m.role='assistant' AND m.stream_id LIKE 'failure:%' AND EXISTS (
@@ -685,6 +686,26 @@ export async function createApp(dependencies: AppDependencies = {}) {
       publicConfiguration().llmReady,
       'web',
     );
+  });
+  app.post('/api/conversation/archive-today', async (request, reply) => {
+    const { threadId, botId, timeZone } = z
+      .object({
+        threadId: z.uuid(),
+        botId: z.uuid().optional(),
+        timeZone: z
+          .string()
+          .max(100)
+          .regex(/^[A-Za-z]/),
+      })
+      .strict()
+      .parse(request.body);
+    let zone: string;
+    try {
+      zone = new Intl.DateTimeFormat('en', { timeZone }).resolvedOptions().timeZone;
+    } catch {
+      return reply.code(400).send({ error: 'Select a valid time zone before archiving messages.' });
+    }
+    return archiveTodaysMessages(threadId, zone, botId);
   });
   app.post('/api/conversation/reset', async (request, reply) => {
     const capture = snapshotAnalytics(dependencies.analytics);

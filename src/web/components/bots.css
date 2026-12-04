@@ -1124,3 +1124,27 @@ button.panel-row-head {
   overflow: hidden;
   border-radius: 10px;
 }
+
+.bot-row {
+  position: relative;
+  min-width: 0;
+}
+.bot-row > :is(.bot-brand, .bot-item) {
+  padding-right: 38px;
+}
+.bot-row-actions {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+}
+.bot-row-actions > button {
+  width: 28px;
+  height: 28px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .bot-row:not(:hover):not(:focus-within):not(:has(> [aria-current='page']))
+    .bot-row-actions:not(:has([aria-expanded='true'])) {
+    opacity: 0;
+  }
+}

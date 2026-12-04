@@ -399,6 +399,98 @@ test(
 );
 
 test(
+  'archiving today hides only the selected chat’s messages from history and search',
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 45_000 },
+  async (t) => {
+    const nod = await startNod();
+    t.after(() => nod.close());
+    const { threadId } = await nod.state();
+    const bot = await nod.api<{ id: string }>('POST', '/api/bots', {
+      name: 'Research bot',
+      model: { connectionId: randomUUID(), modelId: 'scripted', effort: 'medium' },
+    });
+    const timeZone = 'America/Los_Angeles';
+    const [mainToday, botToday, botYesterday, foreignToday] = Array.from({ length: 4 }, randomUUID);
+    for (const [id, owner, botId, offset] of [
+      [mainToday, 'local-development', null, 0],
+      [botToday, 'local-development', bot.id, 0],
+      [botYesterday, 'local-development', bot.id, -1],
+      [foreignToday, 'synthetic-foreign-owner', bot.id, 0],
+    ] as const) {
+      await nod.query(
+        `INSERT INTO messages(id,owner_id,thread_id,bot_id,role,text,created_at)
+         VALUES($1,$2,$3,$4,'assistant','Archive fixture',
+           (date_trunc('day',now() AT TIME ZONE $5) + $6 * interval '1 second') AT TIME ZONE $5)`,
+        [id, owner, threadId, botId, timeZone, offset],
+      );
+    }
+    const archive = (botId?: string) =>
+      nod.api<{ archived: number }>('POST', '/api/conversation/archive-today', {
+        threadId,
+        botId,
+        timeZone,
+      });
+    const botMessages = async () =>
+      (
+        await nod.api<{ messages: { id: string }[] }>('GET', `/api/bots/${bot.id}/messages`)
+      ).messages.map(({ id }) => id);
+    const search = async (botId?: string) =>
+      (
+        await nod.api<{ id: string }[]>(
+          'GET',
+          '/api/messages/search?q=Archive+fixture' + (botId ? '&botId=' + botId : ''),
+        )
+      ).map(({ id }) => id);
+
+    assert.deepEqual(await botMessages(), [botYesterday, botToday]);
+    assert.deepEqual(await search(bot.id), [botToday, botYesterday]);
+    assert.deepEqual(await archive(bot.id), { archived: 1 });
+    assert.deepEqual(await archive(bot.id), { archived: 0 });
+    assert.deepEqual(await botMessages(), [botYesterday]);
+    assert.deepEqual(await search(bot.id), [botYesterday]);
+    assert.deepEqual(await search(), [mainToday]);
+    await assert.rejects(archive(randomUUID()), /404/);
+    const handoffId = randomUUID();
+    await nod.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,handoff_browser_id,started_at)
+       VALUES($1,'local-development',$2,$2,'user','Open the browser','waiting','question','synthetic-browser',now())`,
+      [handoffId, threadId],
+    );
+    await assert.rejects(archive(), /Finish or stop this chat’s active work/);
+    await nod.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,parent_turn_id,started_at)
+       VALUES($1,'local-development',$2,$2,'resume','The owner returned control','succeeded',$3,now())`,
+      [randomUUID(), threadId, handoffId],
+    );
+    const mainCount = await nod.query<{ count: number }>(
+      `SELECT count(*)::int AS count FROM messages
+       WHERE owner_id='local-development' AND thread_id=$1 AND bot_id IS NULL AND hidden_at IS NULL
+         AND (created_at AT TIME ZONE $2)::date=(now() AT TIME ZONE $2)::date`,
+      [threadId, timeZone],
+    );
+    assert.deepEqual(await archive(), { archived: mainCount[0]!.count });
+    assert.ok(!(await nod.state()).messages.some(({ id }) => id === mainToday));
+    assert.deepEqual(await search(), []);
+    assert.deepEqual(
+      new Set(
+        (
+          await nod.query<{ id: string }>(
+            'SELECT id FROM messages WHERE id=ANY($1::uuid[]) AND archived_at IS NOT NULL AND hidden_at IS NOT NULL',
+            [[mainToday, botToday, botYesterday, foreignToday]],
+          )
+        ).map(({ id }) => id),
+      ),
+      new Set([mainToday, botToday]),
+    );
+    assert.equal(
+      (await nod.query('SELECT id FROM messages WHERE id=ANY($1::uuid[])', [[mainToday, botToday]]))
+        .length,
+      2,
+    );
+  },
+);
+
+test(
   'end to end, each bot keeps its own chat, session, tools and note while Nod keeps its own',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 240_000 },
   async (t) => {

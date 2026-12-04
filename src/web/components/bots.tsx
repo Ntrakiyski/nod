@@ -15,7 +15,8 @@ import type { Activity } from '../../shared/contracts';
 import { botInstructionsLimit, botEmojis, botNameLimit } from '../../shared/bots';
 import { api, errorMessage } from '../lib/api';
 import { botActivity, botLine, botPath, type Bot } from '../lib/bots';
-import { Plus, Settings, X } from './icons';
+import { Ellipsis, FileArchive, Plus, Settings, X } from './icons';
+import { ActionMenu, ActionMenuItem } from './action-menu';
 import { NodModelName, BotModel } from './model-choices';
 import { NodAvatar, BotAvatar } from './bot-avatar';
 import { LiveLine } from './live-line';
@@ -175,6 +176,43 @@ function ContextMenu({
   );
 }
 
+function ChatRowActions({ name, archive }: { name: string; archive?: () => Promise<number> }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <ActionMenu
+      label={`Actions for ${name}`}
+      className="bot-row-actions"
+      trigger={
+        <Button variant="ghost" size="icon">
+          <Ellipsis size={16} aria-hidden="true" />
+        </Button>
+      }
+      disabled={!archive || busy}
+    >
+      {(close) => (
+        <ActionMenuItem
+          onClick={async () => {
+            if (!archive || busy) return;
+            close();
+            setBusy(true);
+            try {
+              const count = await archive();
+              toast(count ? 'Today’s messages were archived.' : 'No messages to archive today.');
+            } catch (error) {
+              toast(errorMessage(error));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <FileArchive size={16} aria-hidden="true" />
+          Archive today’s conversation
+        </ActionMenuItem>
+      )}
+    </ActionMenu>
+  );
+}
+
 export function BotNav({
   bots,
   activity,
@@ -188,6 +226,7 @@ export function BotNav({
   unread,
   onNavigate,
   onSettings,
+  onArchive,
 }: {
   bots: Bot[];
   activity?: Activity[];
@@ -201,6 +240,7 @@ export function BotNav({
   unread(bot: Bot): boolean;
   onNavigate(path: string): void;
   onSettings(): void;
+  onArchive?(botId?: string): Promise<number>;
 }) {
   const known = useRef<Set<string> | null>(null);
   const [fresh, setFresh] = useState<Set<string>>(new Set());
@@ -232,35 +272,38 @@ export function BotNav({
           <Plus size={16} aria-hidden="true" />
         </Button>
       </div>
-      <a
-        href="/"
-        className="bot-brand"
-        aria-current={mainActive ? 'page' : undefined}
-        aria-label={['Chat with Nod', nodWorking ? 'working' : null, nodUnread ? 'unread' : null]
-          .filter(Boolean)
-          .join(', ')}
-        onClick={link('/')}
-      >
-        <NodAvatar />
-        <span className="bot-meta">
-          <span className="bot-name">Nod</span>
-          <span className={`bot-sub${nodUnread ? ' bot-sub-unread' : ''}`}>
-            {nodWorking ? (
-              <LiveLine
-                item={activity?.find((item) => !item.botId && !item.background)}
-                history={false}
-              />
-            ) : (
-              nodLine || 'Ask me anything'
-            )}
+      <div className="bot-row">
+        <a
+          href="/"
+          className="bot-brand"
+          aria-current={mainActive ? 'page' : undefined}
+          aria-label={['Chat with Nod', nodWorking ? 'working' : null, nodUnread ? 'unread' : null]
+            .filter(Boolean)
+            .join(', ')}
+          onClick={link('/')}
+        >
+          <NodAvatar />
+          <span className="bot-meta">
+            <span className="bot-name">Nod</span>
+            <span className={`bot-sub${nodUnread ? ' bot-sub-unread' : ''}`}>
+              {nodWorking ? (
+                <LiveLine
+                  item={activity?.find((item) => !item.botId && !item.background)}
+                  history={false}
+                />
+              ) : (
+                nodLine || 'Ask me anything'
+              )}
+            </span>
           </span>
-        </span>
-        {nodUnread ? (
-          <span className="bot-dot" aria-hidden="true" />
-        ) : nodWorking ? (
-          <span className="bot-dot bot-dot-working" aria-hidden="true" />
-        ) : null}
-      </a>
+          {nodUnread ? (
+            <span className="bot-dot" aria-hidden="true" />
+          ) : nodWorking ? (
+            <span className="bot-dot bot-dot-working" aria-hidden="true" />
+          ) : null}
+        </a>
+        <ChatRowActions name="Nod" archive={onArchive && (() => onArchive())} />
+      </div>
       {bots.length > 0 && (
         <ul className="bot-list">
           {bots.map((bot) => {
@@ -268,7 +311,7 @@ export function BotNav({
             const isUnread = !active && unread(bot);
             const live = botActivity(activity, bot.id);
             return (
-              <li key={bot.id} className={fresh.has(bot.id) ? 'bot-fresh' : ''}>
+              <li key={bot.id} className={fresh.has(bot.id) ? 'bot-row bot-fresh' : 'bot-row'}>
                 <a
                   href={botPath(bot.id)}
                   className="bot-item"
@@ -310,6 +353,7 @@ export function BotNav({
                   </span>
                   <RowMarker bot={bot} unread={isUnread} />
                 </a>
+                <ChatRowActions name={bot.name} archive={onArchive && (() => onArchive(bot.id))} />
               </li>
             );
           })}

@@ -212,6 +212,8 @@ Nod stops work in the main chat. Independent tasks keep running, and saved task 
 
 Nod has one main chat. `/clear` does not create a second conversation or delete previous messages.
 
+To remove today’s messages from a chat and its search results, open **⋯** next to Nod or a bot in the sidebar and select **Archive today’s conversation**. Nod tags the stored messages as archived. The action applies to the selected chat and uses the time zone shown in your chat. Finish or stop any active work in that chat first.
+
 ## Stop Nod
 
 While Nod works, the status line under the chat shows its work on your messages, and each task started in chat shows its progress on its card, which opens from the tasks line at the end of the chat.
