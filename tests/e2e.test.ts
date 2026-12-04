@@ -399,6 +399,26 @@ test(
 );
 
 test(
+  'the owner’s Exa setting persists across a restart',
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 45_000 },
+  async (t) => {
+    const nod = await startNod();
+    t.after(() => nod.close());
+    const path = '/api/settings/internet';
+    const disabled = { exaEnabled: false };
+    const enabled = { exaEnabled: true };
+    assert.deepEqual(await nod.api('GET', path), enabled);
+    assert.deepEqual(await nod.api('PATCH', path, disabled), disabled);
+    await assert.rejects(nod.api('PATCH', path, { exaEnabled: 'yes' }), /400/);
+    await nod.crash();
+    await nod.restart();
+    assert.deepEqual(await nod.api('GET', path), disabled);
+    assert.deepEqual(await nod.api('PATCH', path, enabled), enabled);
+    assert.deepEqual(await nod.api('GET', path), enabled);
+  },
+);
+
+test(
   'archiving today hides only the selected chat’s messages from history and search',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 45_000 },
   async (t) => {

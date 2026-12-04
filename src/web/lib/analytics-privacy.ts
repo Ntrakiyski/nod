@@ -27,6 +27,7 @@ export function analyticsRoute(value: string) {
     if (
       [
         '/settings/models',
+        '/settings/internet',
         '/settings/memory',
         '/settings/computer-use',
         '/settings/notifications',

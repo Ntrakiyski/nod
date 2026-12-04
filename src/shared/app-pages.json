@@ -8,6 +8,7 @@
   "/settings": "Settings",
   "/settings/notifications": "Settings > Notifications",
   "/settings/models": "Settings > Models",
+  "/settings/internet": "Settings > Internet",
   "/settings/voice": "Settings > Voice & audio",
   "/settings/memory": "Settings > Memory",
   "/settings/computer-use": "Settings > Computer use",

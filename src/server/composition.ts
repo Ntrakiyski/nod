@@ -178,6 +178,7 @@ import { createPostgresObjectStore } from './object-storage.ts';
 import { loadPrivacyNoticeFile, registerPrivacyNotice } from './privacy.ts';
 import { createDocumentation } from './documentation.ts';
 import { initializeDatabase, pool } from './db.ts';
+import { exaSearchEnabled, registerInternetSettings } from './internet-settings.ts';
 import { events, refresh } from './events.ts';
 import { createIntegrations } from './integrations.ts';
 import {
@@ -542,6 +543,8 @@ export function createDefaultAdapters(
       model,
       sessionRoot: join(dataRoot, 'sessions'),
       configRoot: join(dataRoot, 'pi'),
+      exaEnabled: () => exaSearchEnabled(pool, ownerId),
+      exaBaseUrl: env.EXA_BASE_URL,
       traces,
     }),
     computer: createContainerBrowserComputer({
@@ -3651,6 +3654,7 @@ async function initializeApplication(
   integrations.registerRoutes(app);
   localFiles.registerRoutes(app);
   computerUse.registerRoutes(app);
+  registerInternetSettings(app, pool, ownerId);
   personal.registerRoutes(app);
   scheduleIdeas.registerRoutes(app);
   phoneOffer.registerRoutes(app);

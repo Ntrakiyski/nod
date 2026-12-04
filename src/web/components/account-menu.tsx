@@ -4,6 +4,7 @@ export type AccountTab =
   | 'General'
   | 'Notifications'
   | 'Models'
+  | 'Internet'
   | 'Voice & audio'
   | 'Memory'
   | 'Computer use'

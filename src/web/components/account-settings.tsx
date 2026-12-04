@@ -5,6 +5,7 @@ import {
   Bell,
   Brain,
   Ellipsis,
+  Globe,
   KeyRound,
   Mic,
   Monitor,
@@ -25,6 +26,7 @@ import { DataSharing } from './data-sharing';
 import { LocalFilesSettings } from './local-files-settings';
 import { ComputerUseSettings } from './computer-use-settings';
 import { ModelSettings } from './models';
+import { InternetSettings } from './internet-settings';
 import { VoiceSettings } from './voice-settings';
 import { Memory, type MemoryNavigationState } from '../pages/memory';
 import { GeneralPreferences, QuietHours } from './settings-preferences';
@@ -45,6 +47,7 @@ export const settingsSections = [
   { id: 'general', label: 'General', path: '/settings', icon: Settings },
   { id: 'notifications', label: 'Notifications', path: '/settings/notifications', icon: Bell },
   { id: 'models', label: 'Models', path: '/settings/models', icon: KeyRound },
+  { id: 'internet', label: 'Internet', path: '/settings/internet', icon: Globe },
   { id: 'voice', label: 'Voice & audio', path: '/settings/voice', icon: Mic },
   { id: 'memory', label: 'Memory', path: '/settings/memory', icon: Brain },
   {
@@ -427,6 +430,12 @@ export function AccountSettings({
                       Models
                     </h2>
                     <ModelSettings />
+                  </section>
+                  <section className="settings-category" aria-labelledby={`${id}-internet`}>
+                    <h2 id={`${id}-internet`} tabIndex={-1}>
+                      Internet
+                    </h2>
+                    <InternetSettings />
                   </section>
                   <section className="settings-category" aria-labelledby={`${id}-voice`}>
                     <h2 id={`${id}-voice`} tabIndex={-1}>
