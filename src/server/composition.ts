@@ -2901,12 +2901,13 @@ async function initializeApplication(
                   latestReply: _latest,
                   lastMessage: _last,
                   instructions,
+                  objective,
                   ...bot
                 }) => {
                   const now = live.find((item) => item.botId === bot.id && !item.background);
                   return {
                     ...bot,
-                    ...(!caller || caller === bot.id ? { instructions } : {}),
+                    ...(!caller || caller === bot.id ? { instructions, objective } : {}),
                     now: now?.step ?? now?.title ?? null,
                     note: `team/${bot.id}.md`,
                     ...owned(bot.id),

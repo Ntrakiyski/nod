@@ -12,7 +12,12 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import type { Activity } from '../../shared/contracts';
-import { botInstructionsLimit, botEmojis, botNameLimit } from '../../shared/bots';
+import {
+  botInstructionsLimit,
+  botEmojis,
+  botNameLimit,
+  botObjectiveLimit,
+} from '../../shared/bots';
 import { api, errorMessage } from '../lib/api';
 import { botActivity, botLine, botPath, type Bot } from '../lib/bots';
 import { Ellipsis, FileArchive, Plus, Settings, X } from './icons';
@@ -727,24 +732,26 @@ function NameField({ bot }: { bot: Bot }) {
   );
 }
 
-function InstructionsField({ bot }: { bot: Bot }) {
-  const [value, setValue] = useState(bot.instructions);
-  const saved = useRef(bot.instructions);
+function BotTextField({ bot, field }: { bot: Bot; field: 'objective' | 'instructions' }) {
+  const objective = field === 'objective';
+  const stored = bot[field];
+  const [value, setValue] = useState(stored);
+  const saved = useRef(stored);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const focused = useRef(false);
   useEffect(() => {
     if (!focused.current) {
-      setValue(bot.instructions);
-      saved.current = bot.instructions;
+      setValue(stored);
+      saved.current = stored;
     }
-  }, [bot.instructions]);
+  }, [stored]);
   const latest = useRef(value);
   function save(next: string) {
     clearTimeout(timer.current);
     timer.current = undefined;
     if (next.trim() === saved.current.trim()) return;
     saved.current = next;
-    void changeBot(bot.id, { instructions: next }).catch((cause) => toast(errorMessage(cause)));
+    void changeBot(bot.id, { [field]: next }).catch((cause) => toast(errorMessage(cause)));
   }
   useEffect(
     () => () => {
@@ -757,9 +764,11 @@ function InstructionsField({ bot }: { bot: Bot }) {
       className="input"
       value={value}
       rows={3}
-      aria-label="Instructions"
-      placeholder="What should it always or never do?"
-      maxLength={botInstructionsLimit}
+      aria-label={objective ? 'Objective' : 'Instructions'}
+      placeholder={
+        objective ? 'What should this bot work toward?' : 'What should it always or never do?'
+      }
+      maxLength={objective ? botObjectiveLimit : botInstructionsLimit}
       onFocus={() => (focused.current = true)}
       onChange={(event) => {
         const next = event.target.value;
@@ -892,10 +901,18 @@ export function BotPanel({
               </div>
               <div className="panel-row">
                 <div className="panel-row-head panel-row-still">
+                  <span>Objective</span>
+                </div>
+                <div className="panel-row-body">
+                  <BotTextField key={bot.id} bot={bot} field="objective" />
+                </div>
+              </div>
+              <div className="panel-row">
+                <div className="panel-row-head panel-row-still">
                   <span>Instructions</span>
                 </div>
                 <div className="panel-row-body">
-                  <InstructionsField key={bot.id} bot={bot} />
+                  <BotTextField key={bot.id} bot={bot} field="instructions" />
                 </div>
               </div>
             </div>

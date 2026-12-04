@@ -2262,8 +2262,15 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
       undefined,
       turn.background ? { turnId: turn.id, sessionId: turn.session_id } : undefined,
     ),
-    pool.query<{ id: string; uid: number; name: string; job: string; instructions: string }>(
-      'SELECT id,uid,name,job,instructions FROM bots WHERE owner_id=$1 AND archived_at IS NULL ORDER BY created_at,id',
+    pool.query<{
+      id: string;
+      uid: number;
+      name: string;
+      job: string;
+      objective: string;
+      instructions: string;
+    }>(
+      'SELECT id,uid,name,job,objective,instructions FROM bots WHERE owner_id=$1 AND archived_at IS NULL ORDER BY created_at,id',
       [ownerId],
     ),
     pool.query<{ title: string; status: string; createdAt: Date }>(

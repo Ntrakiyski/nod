@@ -507,7 +507,12 @@ test(
       name: 'Penny',
       model,
     });
-    await nod.api('PATCH', `/api/bots/${penny.id}`, { job: 'Track my bills' });
+    const objective = 'Identify upcoming bills and flag price changes.';
+    const saved = await nod.api<{ objective: string }>('PATCH', `/api/bots/${penny.id}`, {
+      job: 'Track my bills',
+      objective,
+    });
+    assert.equal(saved.objective, objective);
 
     await t.test(
       'a bot answers in its own chat and session with its note and the team',
@@ -521,7 +526,7 @@ test(
             ['user', 'check the electricity bill', penny.id],
             [
               'assistant',
-              `Penny: check the electricity bill | note team/${penny.id}.md | bots Penny`,
+              `Penny: check the electricity bill | note team/${penny.id}.md | bots Penny | objective ${objective}`,
               penny.id,
             ],
           ],

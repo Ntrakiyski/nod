@@ -58,7 +58,7 @@ function scriptedReply(messages: Entry[]) {
   );
   const current = messages.slice(finished + 1);
   let task: { id: string } | undefined;
-  let bot: { id: string; name: string } | undefined;
+  let bot: { id: string; name: string; objective?: string } | undefined;
   let bots: Array<{ name: string }> = [];
   let note = '';
   let background = false;
@@ -69,7 +69,8 @@ function scriptedReply(messages: Entry[]) {
     const text = data?.currentInstruction;
     const id = data?.messageId ?? data?.currentMessageId;
     if (data?.task && typeof data.task === 'object') task = data.task as { id: string };
-    if (data?.bot && typeof data.bot === 'object') bot = data.bot as { id: string; name: string };
+    if (data?.bot && typeof data.bot === 'object')
+      bot = data.bot as { id: string; name: string; objective?: string };
     if (Array.isArray(data?.bots)) bots = data.bots as Array<{ name: string }>;
     note = /Yours is (team\/[\w-]+\.md)/.exec(textOf(entry))?.[1] ?? note;
     if (data?.mode === 'background') background = true;
@@ -137,7 +138,7 @@ function scriptedReply(messages: Entry[]) {
           };
     return {
       hold: said.startsWith('hold:') ? said : undefined,
-      text: `${bot.name}: ${said} | note ${note} | bots ${bots.map(({ name }) => name).join(',')}`,
+      text: `${bot.name}: ${said} | note ${note} | bots ${bots.map(({ name }) => name).join(',')}${bot.objective ? ' | objective ' + bot.objective : ''}`,
     };
   }
   const make = /^make bot: (\w+) \| (.+)$/.exec(said);

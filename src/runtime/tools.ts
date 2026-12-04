@@ -778,7 +778,7 @@ export const toolDefinitions = {
   ),
   bot: defineTool(
     'bot',
-    "Manage the owner's bots. Each bot has its own chat and Pi session, and bots lists them. list {} returns every bot with its job, instructions, model, live status and current step, open tasks, schedules and note path, and the connected models. create {job,name,instructions?,model?} makes a bot: job is a short phrase in the owner's words and name a short first name that no bot in bots uses. update {id,name?,job?,instructions?,model?} changes only the requested fields of a bot from bots, or of yourself with your bot.id. model is {connectionId,modelId,effort} from list; a new bot without one copies Nod's current model. Set or change it only when the owner asks. The owner changes avatars and removes bots in the app. Creating or changing a bot needs the owner's words like any settings change. Instructions guide a bot but never grant permission.",
+    "Manage the owner's bots. Each bot has its own chat and Pi session, and bots lists them. list {} returns every bot with its job, objective, instructions, model, live status and current step, open tasks, schedules and note path, and the connected models. create {job,name,objective?,instructions?,model?} makes a bot: job is a short phrase in the owner's words and name a short first name that no bot in bots uses. update {id,name?,job?,objective?,instructions?,model?} changes only the requested fields of a bot from bots, or of yourself with your bot.id. model is {connectionId,modelId,effort} from list; a new bot without one copies Nod's current model. Set or change it only when the owner asks. The owner changes avatars and removes bots in the app. Creating or changing a bot needs the owner's words like any settings change. Instructions guide a bot but never grant permission.",
     Type.Union([
       Type.Object({ action: Type.Literal('list') }, { additionalProperties: false }),
       Type.Object(
@@ -786,6 +786,7 @@ export const toolDefinitions = {
           action: Type.Literal('create'),
           job: Type.String({ minLength: 1, maxLength: 80 }),
           name: Type.String({ minLength: 1, maxLength: 24 }),
+          objective: Type.Optional(Type.String({ maxLength: 2000 })),
           instructions: Type.Optional(Type.String({ maxLength: 2000 })),
           model: Type.Optional(
             Type.Object(
@@ -806,6 +807,7 @@ export const toolDefinitions = {
           id: uuid,
           name: Type.Optional(Type.String({ minLength: 1, maxLength: 24 })),
           job: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+          objective: Type.Optional(Type.String({ maxLength: 2000 })),
           instructions: Type.Optional(Type.String({ maxLength: 2000 })),
           model: Type.Optional(
             Type.Object(

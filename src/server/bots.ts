@@ -5,6 +5,7 @@ import { z } from 'zod';
 import {
   botAvatarSchema,
   botInstructionsLimit,
+  botObjectiveLimit,
   botJobLimit,
   botEmojis,
   botName,
@@ -29,6 +30,7 @@ export const botChange = z
   .object({
     name: z.string().optional(),
     job: z.string().trim().max(botJobLimit).optional(),
+    objective: z.string().trim().max(botObjectiveLimit).optional(),
     instructions: z.string().trim().max(botInstructionsLimit).optional(),
     avatar: botAvatarSchema.optional(),
     model: modelSelectionInput.optional(),
@@ -40,6 +42,7 @@ export const botAction = z
     id: z.uuid(),
     name: z.string().optional(),
     job: z.string().trim().max(botJobLimit).optional(),
+    objective: z.string().trim().max(botObjectiveLimit).optional(),
     instructions: z.string().trim().max(botInstructionsLimit).optional(),
     model: modelSelectionInput.optional(),
   })
@@ -49,6 +52,7 @@ export const botCreate = z
   .object({
     name: z.string(),
     job: z.string().trim().min(1).max(botJobLimit),
+    objective: z.string().trim().max(botObjectiveLimit).optional(),
     instructions: z.string().trim().max(botInstructionsLimit).optional(),
     model: modelSelectionInput.optional(),
   })
@@ -91,6 +95,7 @@ export function createBots(options: {
       id: string;
       name: string;
       job: string;
+      objective: string;
       instructions: string;
       avatar: string;
       model: ModelSelection;
@@ -102,7 +107,7 @@ export function createBots(options: {
       latest_id: string | null;
       latest_at: Date | null;
     }>(
-      `SELECT b.id,b.name,b.job,b.instructions,b.avatar,b.model,b.created_at,t.status,q.text AS question,
+      `SELECT b.id,b.name,b.job,b.objective,b.instructions,b.avatar,b.model,b.created_at,t.status,q.text AS question,
          last.role AS last_role,last.text AS last_text,latest.id AS latest_id,latest.created_at AS latest_at
        FROM bots b
        LEFT JOIN LATERAL (SELECT u.id,u.status FROM turns u WHERE u.owner_id=b.owner_id AND u.bot_id=b.id
@@ -126,6 +131,7 @@ export function createBots(options: {
         id: row.id,
         name: row.name,
         job: row.job,
+        objective: row.objective,
         instructions: row.instructions,
         avatar: row.avatar,
         model: row.model,
@@ -187,6 +193,7 @@ export function createBots(options: {
     profile: {
       name: string;
       job?: string;
+      objective?: string;
       instructions?: string;
       avatar?: string;
       model?: ModelSelection;
@@ -210,13 +217,14 @@ export function createBots(options: {
     options.validateModel?.(model);
     const id = randomUUID();
     await client.query(
-      `INSERT INTO bots(id,owner_id,name,job,instructions,avatar,model,uid)
-       VALUES($1,$2,$3,$4,$5,$6,$7,(SELECT COALESCE(max(uid),99999)+1 FROM bots WHERE owner_id=$2))`,
+      `INSERT INTO bots(id,owner_id,name,job,objective,instructions,avatar,model,uid)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,(SELECT COALESCE(max(uid),99999)+1 FROM bots WHERE owner_id=$2))`,
       [
         id,
         ownerId,
         name,
         profile.job ?? '',
+        profile.objective ?? '',
         profile.instructions ?? '',
         avatar,
         JSON.stringify(model),
@@ -236,7 +244,7 @@ export function createBots(options: {
     if (change.model) options.validateModel?.(change.model);
     await client.query(
       `UPDATE bots SET name=COALESCE($3,name),job=COALESCE($4,job),instructions=COALESCE($5,instructions),
-         avatar=COALESCE($6,avatar),model=COALESCE($7::jsonb,model),updated_at=now()
+         avatar=COALESCE($6,avatar),model=COALESCE($7::jsonb,model),objective=COALESCE($8,objective),updated_at=now()
        WHERE id=$1 AND owner_id=$2`,
       [
         id,
@@ -246,6 +254,7 @@ export function createBots(options: {
         change.instructions ?? null,
         change.avatar ?? null,
         change.model ? JSON.stringify(change.model) : null,
+        change.objective ?? null,
       ],
     );
   }
