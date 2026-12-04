@@ -9,6 +9,7 @@ export function IntegrationCard({
   detail,
   badge,
   actions,
+  opener,
   className = '',
 }: {
   id: string;
@@ -18,6 +19,7 @@ export function IntegrationCard({
   detail?: ReactNode;
   badge?: ReactNode;
   actions?: ReactNode;
+  opener?: ReactNode;
   className?: string;
 }) {
   return (
@@ -37,6 +39,7 @@ export function IntegrationCard({
         )}
         {detail && <div className="integration-card-detail">{detail}</div>}
       </div>
+      {opener}
       {actions && <div className="integration-card-actions">{actions}</div>}
     </article>
   );

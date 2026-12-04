@@ -27,6 +27,7 @@ import {
   type createDiscoveredConnections,
 } from './discovered-connections.ts';
 import { bundledApps } from './app-catalog.ts';
+import { summarizeTool } from './tool-summary.ts';
 import { afterRollback, transaction } from './transaction.ts';
 import type { WorkAdmission } from './work-admission.ts';
 import type { SiteIcon } from '../ports/link-preview.ts';
@@ -796,6 +797,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
                 ? 'connected'
                 : 'disconnected',
           ...(row ? { connectionId: row.id, accountId: row.account_id! } : {}),
+          ...(active ? { managedTools: true } : {}),
           ...(row
             ? {
                 disconnectPending: row.revoked,
@@ -2524,6 +2526,50 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
         (await list()).filter(
           (connection) => !connection.accessPaths?.some((path) => path.kind === 'browser'),
         ),
+      );
+      scope.get<{ Params: { id: string } }>(
+        '/api/apps/:id/managed-tools',
+        async (request, reply) => {
+          const id = z.uuid().parse(request.params.id);
+          const { query } = z
+            .object({ query: z.string().trim().min(1).max(200).optional() })
+            .strict()
+            .parse(request.query);
+          const connection = async () =>
+            (await connectionRows(configuredOwner)).find(
+              (entry) =>
+                entry.id === id &&
+                entry.account_id &&
+                entry.account_active &&
+                !entry.revoked &&
+                entry.slug !== retiredNotionMcp &&
+                configurationMatches(entry),
+            );
+          const row = await connection();
+          if (!row) throw new IntegrationError('This connected account is unavailable.', 404);
+          const signal = AbortSignal.timeout(20_000);
+          const { tools } = await withAccountSession(configuredOwner, [row], signal, (session) =>
+            session.search(
+              `${row.slug} ${query ?? 'list tools to search, read, create, update and delete'}`,
+              signal,
+            ),
+          );
+          if ((await connection())?.account_id !== row.account_id)
+            throw new IntegrationError('This connected account changed.', 409);
+          const listed = Object.entries(z.record(z.string(), z.unknown()).parse(tools))
+            .filter(([name]) => matchingService(name, [row.slug]) === row.slug)
+            .map(([name, value]) => {
+              const description = z.object({ description: z.string().optional() }).safeParse(value);
+              return {
+                ...summarizeTool({
+                  name: name.slice(row.slug.length + 1),
+                  description: description.success ? description.data.description : undefined,
+                }),
+                name,
+              };
+            });
+          return reply.header('Cache-Control', 'no-store').send(listed);
+        },
       );
       scope.get('/api/apps/catalog', async () => catalog());
       scope.post('/api/apps/setup-status', async (request, reply) => {
