@@ -28,6 +28,7 @@ import { LiveLine } from './live-line';
 import { sidebarItems } from '../lib/navigation';
 import { Button, Dialog, DialogContent, DialogTitle, Input, Loading, Notice } from './ui';
 import { EmojiCatalog } from './emoji-picker';
+import { BotToolAccessSettings } from './bot-tool-access';
 
 function plain(event: MouseEvent) {
   return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0);
@@ -914,6 +915,9 @@ export function BotPanel({
                 <div className="panel-row-body">
                   <BotTextField key={bot.id} bot={bot} field="instructions" />
                 </div>
+              </div>
+              <div className="panel-row">
+                <BotToolAccessSettings key={bot.id} bot={bot} onSaved={botsChanged} />
               </div>
             </div>
           </>

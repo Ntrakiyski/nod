@@ -1717,6 +1717,7 @@ async function initializeApplication(
                       : (async () => {
                           integrations.serviceWait('action', action);
                           const turn = { threadId: provenance.threadId, turnId: provenance.turnId };
+                          await integrations.assertToolAccess(ownerId, action, args, turn);
                           const { verifiedBinding, validateCalendar } =
                             await approvalTargets.verifyConfirmedTarget(action, args, provenance);
                           const ready = hasWorkspaceFiles(args)
@@ -2352,7 +2353,7 @@ async function initializeApplication(
       skipTurn: async (sourceId) =>
         sourceId.startsWith('proactivity:') && !(await proactivity.canRun()),
       accountProfile,
-      connectedApps: integrations.connectedApps,
+      connectedApps: (turnId) => integrations.connectedApps(ownerId, false, turnId),
       mcpServers: discovered.servers,
       memoryContext: memory.context,
       recall: personal.recall,
@@ -2680,7 +2681,14 @@ async function initializeApplication(
             },
           });
         }
-        await integrations.assertOffered(ownerId, action, options.signal);
+        await integrations.assertToolAccess(ownerId, action, args, turn);
+        await integrations.assertOffered(
+          ownerId,
+          action,
+          options.signal,
+          turn,
+          typeof args.connectionId === 'string' ? args.connectionId : undefined,
+        );
         const prepare = async () => {
           if (hasWorkspaceFiles(args)) {
             const ref = options.signal
@@ -2698,9 +2706,7 @@ async function initializeApplication(
             await withTurnLock(ref, async () => {});
             return result;
           }
-          return isLocalFilesAction(action)
-            ? integrations.prepare(ownerId, action, args, turn, options.signal)
-            : integrations.prepare(ownerId, action, args);
+          return integrations.prepare(ownerId, action, args, turn, options.signal);
         };
         const resolved =
           isLocalFilesAction(action) || action === 'CONNECTED_HTTP' ? await prepare() : undefined;

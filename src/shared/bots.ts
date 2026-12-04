@@ -20,6 +20,28 @@ export const avatarUpload = (avatar: string) => uploaded.exec(avatar)?.[1];
 export type BotAvatar = z.infer<typeof botAvatarSchema>;
 export type BotStatus = 'idle' | 'working' | 'needs_you' | 'failed';
 
+export const botToolAccessSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('all') }).strict(),
+  z
+    .object({
+      mode: z.literal('selected'),
+      grants: z
+        .array(
+          z
+            .object({
+              connectionId: z.uuid(),
+              pathId: z.uuid().optional(),
+              tools: z.array(z.string().min(1).max(200)).max(1000).optional(),
+            })
+            .strict(),
+        )
+        .max(200),
+    })
+    .strict(),
+]);
+
+export type BotToolAccess = z.infer<typeof botToolAccessSchema>;
+
 export interface Bot {
   id: string;
   name: string;
@@ -28,6 +50,7 @@ export interface Bot {
   instructions: string;
   avatar: BotAvatar;
   model: ModelSelection;
+  toolAccess: BotToolAccess;
   createdAt: string;
   status: BotStatus;
   question: string | null;

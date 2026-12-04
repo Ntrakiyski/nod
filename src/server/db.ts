@@ -163,6 +163,7 @@ export async function initializeDatabase() {
       uid integer NOT NULL CHECK (uid>=100000), archived_at timestamptz, retired_at timestamptz
     );
     ALTER TABLE bots ADD COLUMN IF NOT EXISTS objective text NOT NULL DEFAULT '';
+    ALTER TABLE bots ADD COLUMN IF NOT EXISTS tool_access jsonb NOT NULL DEFAULT '{"mode":"all"}';
     CREATE UNIQUE INDEX IF NOT EXISTS bots_name ON bots(owner_id,lower(name)) WHERE archived_at IS NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS bots_uid ON bots(owner_id,uid);
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS bot_id uuid;

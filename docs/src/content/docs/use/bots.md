@@ -15,6 +15,16 @@ Select **+** at the top of the sidebar, give the bot a name, pick an avatar and 
 
 You can also ask Nod or any bot in chat, for example "Make me a bot called Penny that tracks my bills."
 
+## Choose a bot’s tool access
+
+Open the bot’s settings and expand **Tool access**. Bots start with **All connected apps**, including apps and tools you connect later.
+
+Choose **Selected apps and tools** to limit the bot to specific connections. Select a whole connection or access path to allow its current and future tools, or choose individual tools for a managed app or MCP server. HTTP and CLI paths need their own whole-path selection; selecting an MCP tool does not allow either path. An empty selection blocks all connected tools, and new connections stay blocked until you select them.
+
+Select **Save tool access** to apply the change to the bot’s chat, tasks and schedules. Nod checks the current selection before sending each request, including previously approved requests. Removing access blocks later calls but cannot undo a request already sent. Allowed actions still go through normal [approvals](/trust/approvals/).
+
+These settings restrict connected-app tools, not browser use, Internet access, local files, shared memory or Vault. Bot instructions cannot change tool access; edit it in settings.
+
 ## Talk to a bot
 
 Open a bot in the sidebar and write in its chat. Its questions, approvals and answers stay in that chat. A bot can start [tasks](/use/tasks/) and [schedules](/use/schedules/) like Nod, and their results come back to its chat. A dot marks new messages, and a pink dot marks a bot that needs you.
@@ -31,11 +41,11 @@ Each bot writes only its own things and can read everyone's, Nod's included.
 | Folder    | Its files in the [workspace](/use/workspace/) live in `bots/<id>`. Other bots can read and copy them, but not change them.                                                                                                                 |
 | Team note | A short note in the workspace's `team` folder on what you asked it, what it owns and what it found. Ask any bot "What is Penny working on?" and it checks Penny's live status and note.                                                    |
 
-Your apps, Vault, rules and settings are shared: bots use them with the same [approvals](/trust/approvals/) as Nod.
+Your app connections, Vault, rules and settings are shared. **Tool access** limits which connected tools each bot can use; allowed actions need the same [approvals](/trust/approvals/) as Nod.
 
 ## Change a bot
 
-Select the name at the top of a bot's chat to open its settings. You can change the avatar, name, model, objective and instructions. An avatar is an emoji, or an image you upload or generate. You can also ask Nod, for example "Rename Scout to Atlas" or "Tell Penny to keep answers short." A bot can change only its own settings. Use **Objective** for the outcome the bot should work toward and **Instructions** for how it should work. The bot copies the objective to its workspace team note when it updates the note. Other bots can read that note. Instructions guide a bot. Only that bot and Nod see them, and they never approve an action.
+Select the name at the top of a bot's chat to open its settings. You can change the avatar, name, model, objective, instructions and tool access. An avatar is an emoji, or an image you upload or generate. You can also ask Nod, for example "Rename Scout to Atlas" or "Tell Penny to keep answers short." A bot can change only its own settings, except tool access, which only you edit in settings. Use **Objective** for the outcome the bot should work toward and **Instructions** for how it should work. The bot copies the objective to its workspace team note when it updates the note. Other bots can read that note. Instructions guide a bot. Only that bot and Nod see them, and they never approve an action.
 
 ## Remove a bot
 

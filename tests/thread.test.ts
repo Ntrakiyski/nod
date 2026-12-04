@@ -6225,6 +6225,127 @@ test(
             const botContext = contexts.find((context) => context.turnId === chat.turnId)!;
             assert.equal(botContext.sessionId, bot);
             assert.equal(botContext.bot?.id, bot);
+            const { createBots, botChange, botCreate } = await import('../src/server/bots.ts');
+            const { createBotToolAccess } = await import('../src/server/bot-tool-access.ts');
+            const botSettings = createBots({ pool: db.pool, ownerId, nodModel: () => null });
+            const access = createBotToolAccess(db.pool, ownerId);
+            const settings = Fastify();
+            botSettings.registerRoutes(settings);
+            try {
+              assert.deepEqual((await botSettings.get(db.pool, bot)).toolAccess, { mode: 'all' });
+              assert.deepEqual(await access.policy(chat.turnId), { mode: 'all' });
+              const saved = await settings.inject({
+                method: 'PUT',
+                url: `/api/bots/${bot}/tool-access`,
+                payload: { mode: 'selected', grants: [] },
+              });
+              assert.equal(saved.statusCode, 200, saved.body);
+              assert.deepEqual(saved.json().toolAccess, { mode: 'selected', grants: [] });
+              await assert.rejects(
+                access.assert(chat.turnId, randomUUID(), undefined, 'FIXTURE_READ'),
+                /cannot use/,
+              );
+              assert.deepEqual(await access.policy(main.turnId), { mode: 'all' });
+              await assert.rejects(
+                createBotToolAccess(db.pool, 'foreign-owner').policy(chat.turnId),
+                /unavailable/,
+              );
+              assert.equal(botChange.safeParse({ toolAccess: { mode: 'all' } }).success, false);
+              assert.equal(
+                botCreate.safeParse({ name: 'Synthetic', toolAccess: { mode: 'all' } }).success,
+                false,
+              );
+              const invalid = await settings.inject({
+                method: 'PUT',
+                url: `/api/bots/${bot}/tool-access`,
+                payload: { mode: 'selected' },
+              });
+              assert.notEqual(invalid.statusCode, 200);
+              const missing = await settings.inject({
+                method: 'PUT',
+                url: `/api/bots/${randomUUID()}/tool-access`,
+                payload: { mode: 'all' },
+              });
+              assert.equal(missing.statusCode, 404);
+              await db.pool.query(`CREATE TABLE app_connections(id uuid PRIMARY KEY,owner_id text);
+                CREATE TABLE discovered_connections(id uuid PRIMARY KEY,owner_id text,paths jsonb);`);
+              try {
+                const connectionId = randomUUID();
+                const foreign = randomUUID();
+                const pathId = randomUUID();
+                await db.pool.query('INSERT INTO app_connections VALUES($1,$2)', [
+                  foreign,
+                  'foreign-owner',
+                ]);
+                await db.pool.query('INSERT INTO discovered_connections VALUES($1,$2,$3)', [
+                  connectionId,
+                  ownerId,
+                  JSON.stringify([{ id: pathId, kind: 'mcp' }]),
+                ]);
+                const saveGrants = (grants: unknown[]) =>
+                  settings.inject({
+                    method: 'PUT',
+                    url: `/api/bots/${bot}/tool-access`,
+                    payload: { mode: 'selected', grants },
+                  });
+                assert.equal((await saveGrants([{ connectionId: foreign }])).statusCode, 404);
+                assert.equal(
+                  (await saveGrants([{ connectionId, pathId: randomUUID() }])).statusCode,
+                  404,
+                );
+                const grant = { connectionId, pathId, tools: ['read_records'] };
+                assert.equal((await saveGrants([grant])).statusCode, 200);
+                assert.deepEqual((await botSettings.get(db.pool, bot)).toolAccess, {
+                  mode: 'selected',
+                  grants: [grant],
+                });
+                await access.assert(chat.turnId, connectionId, pathId, 'read_records');
+                const resumed = randomUUID();
+                const scheduled = randomUUID();
+                created.push(resumed, scheduled);
+                await db.pool.query(
+                  `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,parent_turn_id,status)
+                  VALUES($1,$2,$3,$4,'resume','Synthetic resumed bot work',$5,'succeeded')`,
+                  [resumed, ownerId, threadId, bot, chat.turnId],
+                );
+                await db.pool.query(
+                  `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status)
+                  VALUES($1,$2,$3,$4,'schedule','Synthetic scheduled bot work','succeeded')`,
+                  [scheduled, ownerId, threadId, bot],
+                );
+                for (const turnId of [resumed, scheduled]) {
+                  await access.assert(turnId, connectionId, pathId, 'read_records');
+                  await assert.rejects(
+                    access.assert(turnId, connectionId, pathId, 'delete_records'),
+                    /cannot use/,
+                  );
+                }
+                await assert.rejects(
+                  access.assert(chat.turnId, connectionId, pathId, 'delete_records'),
+                  /cannot use/,
+                );
+                await db.pool.query('DELETE FROM discovered_connections WHERE id=$1', [
+                  connectionId,
+                ]);
+                assert.equal((await saveGrants([grant])).statusCode, 200);
+                assert.equal(
+                  (await saveGrants([{ ...grant, tools: ['read_records', 'delete_records'] }]))
+                    .statusCode,
+                  404,
+                );
+              } finally {
+                await db.pool.query('DROP TABLE app_connections,discovered_connections');
+              }
+              const restored = await settings.inject({
+                method: 'PUT',
+                url: `/api/bots/${bot}/tool-access`,
+                payload: { mode: 'all' },
+              });
+              assert.equal(restored.statusCode, 200, restored.body);
+              await access.assert(chat.turnId, randomUUID(), undefined, 'FIXTURE_READ');
+            } finally {
+              await settings.close();
+            }
             assert.ok(botContext.bots?.some((item) => item.id === bot));
             assert.ok(!botContext.history.some((item) => item.text.includes('Synthetic main')));
             const next = await thread.submitUserMessage('Synthetic second main request');

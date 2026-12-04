@@ -56,6 +56,7 @@ import { IntegrationError, verifyIntegrationCompletion } from './integration-con
 import { normalizedEmail } from './email-address.ts';
 import { logFailure } from './failure-log.ts';
 import { isLocalFilesAction, type LocalFiles } from './local-files.ts';
+import { BotToolAccessError, botToolAllowed, createBotToolAccess } from './bot-tool-access.ts';
 
 const unverifiedAccount =
   "Nod can't confirm this is the same account, so it can't reconnect it in place. Connect the app again as a new connection; the old one stays in Apps until you remove it.";
@@ -300,6 +301,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
   const directApps = options.discovered?.apps ?? bundledApps;
   const mailCheck = options.mailCheck ?? noMailCheck;
   const configuredOwner = z.string().min(1).max(200).parse(options.ownerId);
+  const toolAccess = createBotToolAccess(pool, configuredOwner);
   const provider = options.provider;
   function connectionAnalytics(app: string): AnalyticsConnection {
     return {
@@ -848,9 +850,19 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
     ];
   }
 
-  async function connectedApps(ownerId = configuredOwner, withAccount = false) {
+  async function connectedApps(ownerId = configuredOwner, withAccount = false, turnId?: string) {
+    const policy = await toolAccess.policy(turnId);
     return (await list(ownerId, { refresh: false }))
       .filter((connection) => connection.status === 'connected' && !connection.savedLogin)
+      .filter(
+        (connection) =>
+          policy.mode === 'all' ||
+          (connection.accessPaths?.length
+            ? connection.accessPaths.some((path) =>
+                botToolAllowed(policy, connection.connectionId!, path.id),
+              )
+            : botToolAllowed(policy, connection.connectionId!)),
+      )
       .map((connection): ConnectedApp & { accountId?: string } => ({
         slug: connection.slug.slice(0, 100),
         name: connection.name.slice(0, 150),
@@ -859,7 +871,13 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
         accountName: connection.accountName?.slice(0, 150),
         accountEmail: connection.accountEmail?.slice(0, 320),
         access: connection.accessPaths?.length
-          ? [...new Set(connection.accessPaths.map((path) => path.kind))]
+          ? [
+              ...new Set(
+                connection.accessPaths
+                  .filter((path) => botToolAllowed(policy, connection.connectionId!, path.id))
+                  .map((path) => path.kind),
+              ),
+            ]
           : ['api'],
         supportsTriggers: connection.supportsTriggers,
         triggersEnabled: connection.triggersEnabled,
@@ -1556,17 +1574,26 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
   }
 
   const offeredActions = new Set<string>();
-  async function assertOffered(ownerId: string, action: string, signal?: AbortSignal) {
+  async function assertOffered(
+    ownerId: string,
+    action: string,
+    signal?: AbortSignal,
+    turn?: TurnRef,
+    connectionId?: string,
+  ) {
     assertOwner(ownerId);
     if (offeredActions.has(action) || !provider.configured || provider.connectionBackoff?.())
       return;
     let offered: boolean;
     try {
+      const policy = await toolAccess.policy(turn?.turnId);
       const rows = await connectionRows(ownerId);
       const slug = matchingService(action, knownServices(rows));
       const row = rows.find(
         (candidate) =>
           candidate.slug === slug &&
+          (!connectionId || candidate.id === connectionId) &&
+          botToolAllowed(policy, candidate.id, undefined, action) &&
           candidate.account_id &&
           !candidate.revoked &&
           candidate.account_active &&
@@ -1606,6 +1633,29 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
     return row;
   }
 
+  async function assertToolAccess(
+    ownerId: string,
+    action: string,
+    args: Record<string, unknown>,
+    turn?: TurnRef,
+  ) {
+    assertOwner(ownerId);
+    if (!turn || isLocalFilesAction(action)) return;
+    if (['CONNECTED_HTTP', 'CONNECTED_MCP_CALL', 'CONNECTED_CLI'].includes(action)) {
+      await toolAccess.assert(
+        turn.turnId,
+        z.uuid().parse(args.connectionId),
+        z.uuid().parse(args.pathId),
+        action === 'CONNECTED_MCP_CALL' ? z.string().min(1).parse(args.tool) : undefined,
+      );
+      return;
+    }
+    const connectionId = z.uuid().optional().parse(args.connectionId);
+    const slug = await actionToolkit(ownerId, action, connectionId);
+    const row = await selectConnection(ownerId, slug, connectionId);
+    await toolAccess.assert(turn.turnId, row.id, undefined, action);
+  }
+
   async function workspaceBytes(
     turn: TurnRef | undefined,
     input: { workspaceFile: string; size?: number; sha256?: string },
@@ -1639,6 +1689,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
     expectedBinding?: string,
     beforeDispatch?: () => Promise<void>,
   ) {
+    await assertToolAccess(ownerId, action, args, turn);
     if (isLocalFilesAction(action)) {
       assertOwner(ownerId);
       signal?.throwIfAborted();
@@ -1693,6 +1744,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
                 notRun: true,
               });
             if (beforeDispatch) await beforeDispatch();
+            await assertToolAccess(ownerId, action, args, turn);
             signal?.throwIfAborted();
             dispatched = true;
             return session.execute(action, providerArgs, row.account_id!, signal);
@@ -1702,6 +1754,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
         signal,
       );
     } catch (error) {
+      if (error instanceof BotToolAccessError) throw error;
       const failed =
         error instanceof IntegrationError
           ? error
@@ -1745,7 +1798,8 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
         };
       const { query, connectionId } = input.data;
       try {
-        const inventory = await connectedApps(ownerId);
+        const policy = await toolAccess.policy(turn?.turnId);
+        const inventory = await connectedApps(ownerId, false, turn?.turnId);
         if (
           connectionId &&
           !inventory.some((connection) => connection.connectionId === connectionId)
@@ -1759,6 +1813,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
             row.account_active &&
             row.slug !== retiredNotionMcp &&
             configurationMatches(row) &&
+            botToolAllowed(policy, row.id) &&
             (!connectionId || row.id === connectionId),
         );
         const services = knownServices(ownerRows);
@@ -1766,7 +1821,10 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
         let suggestions: IntegrationSearch['suggestions'] = [];
         let searched = false;
         let failed: unknown;
-        if (provider.configured && (!connectionId || rows.length)) {
+        if (
+          provider.configured &&
+          (policy.mode === 'all' ? !connectionId || rows.length : rows.length > 0)
+        ) {
           try {
             serviceWait(work);
             const found = await withAccountSession(ownerId, rows, signal, async (session) => {
@@ -1781,6 +1839,11 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
                 return (
                   !(slug && directApps.has(slug)) &&
                   slug !== retiredNotionMcp &&
+                  (policy.mode === 'all' ||
+                    rows.some(
+                      (row) =>
+                        row.slug === slug && botToolAllowed(policy, row.id, undefined, action),
+                    )) &&
                   (!connectionId || rows.some((row) => row.slug === slug))
                 );
               }),
@@ -1803,8 +1866,17 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
             accountName,
             accountEmail,
           }));
-        const discovered = await options.discovered?.search(query, connectionId, signal);
-        if (!searched && !discovered?.accounts.length && (failed || !options.discovered))
+        const discovered = await options.discovered?.search(
+          query,
+          connectionId,
+          signal,
+          turn?.turnId,
+        );
+        if (
+          !searched &&
+          !discovered?.accounts.length &&
+          (failed || (!options.discovered && (policy.mode === 'all' || rows.length)))
+        )
           throw failed ?? new Error('No app tool catalog is available.');
         if (discovered?.accounts.length) {
           Object.assign(tools, {
@@ -1904,6 +1976,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
   ) {
     assertOwner(ownerId);
     signal?.throwIfAborted();
+    await assertToolAccess(ownerId, action, args, turn);
     if (isLocalFilesAction(action)) {
       if (!options.localFiles) throw new IntegrationError('Local files are unavailable.', 503);
       if (turn) await options.localFiles.assertStartedByOwner(turn, client);
@@ -1974,6 +2047,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
             }),
             async (file) => {
               signal?.throwIfAborted();
+              await assertToolAccess(ownerId, action, args, turn);
               const result = await session.upload!(action, file, signal, row.account_id!);
               signal?.throwIfAborted();
               return result;
@@ -3003,6 +3077,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
     watchable,
     watchState,
     assertOffered,
+    assertToolAccess,
     execute,
     executeApproved,
     serviceWait,
@@ -3031,6 +3106,15 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
           'Additional accounts can only be requested when connecting.',
           400,
         );
+      const policy = await toolAccess.policy(turn?.turnId);
+      const visible = (connection: Connection) =>
+        connection.savedLogin ||
+        policy.mode === 'all' ||
+        (connection.accessPaths?.length
+          ? connection.accessPaths.some((path) =>
+              botToolAllowed(policy, connection.connectionId!, path.id),
+            )
+          : botToolAllowed(policy, connection.connectionId!));
       if (action === 'discover') {
         const search = z.string().trim().max(200).optional().parse(query) ?? '';
         const words = search.toLowerCase().split(/\s+/).filter(Boolean);
@@ -3055,7 +3139,10 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
               connections: connections
                 .filter(
                   (connection) =>
-                    connection.slug === slug && connection.connectionId && !connection.savedLogin,
+                    connection.slug === slug &&
+                    connection.connectionId &&
+                    !connection.savedLogin &&
+                    visible(connection),
                 )
                 .map(
                   ({
@@ -3087,14 +3174,27 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
           .replace(/^[a-z][a-z\d+.-]*:\/\//, '')
           .replace(/^www\./, '')
           .split('/')[0]!;
-        const connections = (await list()).map(
-          ({
-            accountId: _accountId,
-            browserUrl: _browserUrl,
-            canRename: _canRename,
-            ...connection
-          }) => connection,
-        );
+        const connections = (await list(configuredOwner, { refresh: false }))
+          .filter(visible)
+          .map(
+            ({
+              accountId: _accountId,
+              browserUrl: _browserUrl,
+              canRename: _canRename,
+              ...connection
+            }) => ({
+              ...connection,
+              ...(connection.accessPaths
+                ? {
+                    accessPaths: connection.accessPaths.filter(
+                      (path) =>
+                        connection.savedLogin ||
+                        botToolAllowed(policy, connection.connectionId!, path.id),
+                    ),
+                  }
+                : {}),
+            }),
+          );
         const logins = connections.filter((connection) => connection.savedLogin);
         const matching = site
           ? logins.filter((connection) => {
@@ -3137,7 +3237,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
         if (!options.discovered)
           throw new IntegrationError('Discovered connections are unavailable.', 503);
         const accounts = (await options.discovered.list())
-          .filter((entry) => entry.slug === slug)
+          .filter((entry) => entry.slug === slug && visible(entry))
           .map(({ connectionId, accountName }) => ({ connectionId, accountName }));
         if (accounts.length && connectionId === undefined && newAccount !== true)
           return { name: serviceInfo(slug).name, accounts };
@@ -3163,6 +3263,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
           (row) =>
             provider.configured &&
             row.slug === slug &&
+            botToolAllowed(policy, row.id) &&
             row.provider_id === providerId &&
             configurationMatches(row) &&
             row.account_id &&

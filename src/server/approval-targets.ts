@@ -71,7 +71,13 @@ export function createApprovalTargetVerifier(options: {
       event_id: eventId,
       max_attendees: 1,
     };
-    await integrations.assertOffered(ownerId, readAction, signal);
+    await integrations.assertOffered(
+      ownerId,
+      readAction,
+      signal,
+      turn,
+      typeof readArgs.connectionId === 'string' ? readArgs.connectionId : undefined,
+    );
     const verdict = await getTrust().check(turn, readAction, readArgs, signal);
     if (verdict.confirm)
       throw new Error(

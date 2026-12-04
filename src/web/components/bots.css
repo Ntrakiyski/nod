@@ -1148,3 +1148,23 @@ button.panel-row-head {
     opacity: 0;
   }
 }
+.bot-tool-access {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  border: 0;
+  padding: 12px 0;
+}
+
+.bot-tool-list {
+  max-height: 240px;
+  overflow: auto;
+}
+
+.bot-tool-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 0;
+  overflow-wrap: anywhere;
+}

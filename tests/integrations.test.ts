@@ -761,7 +761,7 @@ test(
                     }
                   : assert.fail('Use an API or CLI fixture.');
             const action = definition.kind === 'http' ? 'CONNECTED_HTTP' : 'CONNECTED_CLI';
-            const ref = { threadId: randomUUID(), turnId: randomUUID() };
+            const ref = await integrationTurn(database.pool, ownerId);
             const output = await discovered.execute(action, args, ref);
             for (const secret of secrets) assert(!JSON.stringify(output).includes(secret));
             const before = calls;
@@ -1424,10 +1424,11 @@ for (const authentication of ['oauth2', 'bearer', 'x-api-key'] as const)
         tool: definition.contract.tool.name,
         input: definition.contract.input,
       };
-      const output = await discovered.execute('CONNECTED_MCP_CALL', args, {
-        threadId: randomUUID(),
-        turnId: randomUUID(),
-      });
+      const output = await discovered.execute(
+        'CONNECTED_MCP_CALL',
+        args,
+        await integrationTurn(database.pool, 'synthetic-owner'),
+      );
       assert(!JSON.stringify(output).includes(token));
       assert.equal(dispatched, 1);
       await assert.rejects(
@@ -5498,6 +5499,282 @@ test(
   },
 );
 
+test(
+  'bot tool access fences managed calls, uploads, MCP and alternate paths using persisted turns',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const f = await appsFixture(
+      t,
+      {},
+      { readWorkspaceFile: async () => Buffer.from('synthetic file') },
+    );
+    const ownerId = 'local-development';
+    await f.pool
+      .query(`CREATE TABLE bots(id uuid PRIMARY KEY,owner_id text,tool_access jsonb,archived_at timestamptz);
+      CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,bot_id uuid);`);
+    const bot = randomUUID();
+    const turn = await integrationTurn(f.pool, ownerId);
+    await f.pool.query('INSERT INTO bots VALUES($1,$2,$3,NULL)', [bot, ownerId, { mode: 'all' }]);
+    await f.pool.query('UPDATE turns SET bot_id=$2 WHERE id=$1', [turn.turnId, bot]);
+    const setPolicy = (policy: unknown) =>
+      f.pool.query('UPDATE bots SET tool_access=$2 WHERE id=$1', [bot, policy]);
+    const gmail = await f.connect('gmail');
+    const other = await f.connect('slack');
+    f.session.search = async () => ({
+      tools: { GMAIL_SEND_EMAIL: {}, GMAIL_FETCH_EMAILS: {}, SLACK_SEND_MESSAGE: {} },
+      suggestions: [],
+    });
+    let uploads = 0;
+    f.session.upload = async () => {
+      uploads++;
+      return { url: 'https://files.example.test/synthetic' };
+    };
+    await setPolicy({
+      mode: 'selected',
+      grants: [{ connectionId: gmail.connectionId, tools: ['GMAIL_FETCH_EMAILS'] }],
+    });
+    assert.deepEqual(
+      (await f.service.connectedApps(ownerId, false, turn.turnId)).map((app) => app.connectionId),
+      [gmail.connectionId],
+    );
+    const search = await f.service.execute(ownerId, 'SEARCH_TOOLS', { query: 'mail' }, turn);
+    assert.deepEqual(Object.keys((search as { tools: object }).tools), ['GMAIL_FETCH_EMAILS']);
+    await f.service.executeApproved(
+      ownerId,
+      'GMAIL_FETCH_EMAILS',
+      { connectionId: gmail.connectionId },
+      turn,
+    );
+    await assert.rejects(
+      f.service.executeApproved(ownerId, 'GMAIL_FETCH_EMAILS', {}, turn),
+      /Choose a connected account/,
+    );
+    await assert.rejects(
+      f.service.executeApproved(ownerId, 'GMAIL_SEND_EMAIL', {}, turn),
+      /cannot use/,
+    );
+    await assert.rejects(
+      f.service.executeApproved(ownerId, 'SLACK_SEND_MESSAGE', {}, turn),
+      /cannot use/,
+    );
+    const sent = f.executed.length;
+    await assert.rejects(
+      f.service.executeApproved(
+        ownerId,
+        'GMAIL_SEND_EMAIL',
+        { connectionId: gmail.connectionId },
+        turn,
+      ),
+      /cannot use/,
+    );
+    await assert.rejects(
+      f.service.executeApproved(
+        ownerId,
+        'SLACK_SEND_MESSAGE',
+        { connectionId: other.connectionId },
+        turn,
+      ),
+      /cannot use/,
+    );
+    await assert.rejects(
+      f.service.prepare(
+        ownerId,
+        'GMAIL_SEND_EMAIL',
+        { connectionId: gmail.connectionId, attachment: { workspaceFile: 'synthetic.txt' } },
+        turn,
+      ),
+      /cannot use/,
+    );
+    assert.equal(uploads, 0);
+    await assert.rejects(
+      f.service.executeApproved(
+        ownerId,
+        'GMAIL_FETCH_EMAILS',
+        { connectionId: gmail.connectionId },
+        turn,
+        undefined,
+        undefined,
+        async () => {
+          await setPolicy({ mode: 'selected', grants: [] });
+        },
+      ),
+      /cannot use/,
+    );
+    assert.equal(f.executed.length, sent);
+    const emptySearch = await f.service.execute(ownerId, 'SEARCH_TOOLS', { query: 'mail' }, turn);
+    assert.deepEqual((emptySearch as { tools: object }).tools, {});
+
+    const grantVault = await createAppGrantVault(f.pool, {
+      ownerId,
+      keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 1) },
+    });
+    const calls: string[] = [];
+    const discovered = await createDiscoveredConnections(f.pool, {
+      ownerId,
+      baseUrl: 'http://localhost:4310',
+      grantVault,
+      transport: {
+        validateEndpoint: async (endpoint) => endpoint,
+        http: async () => {
+          calls.push('http');
+          return { status: 200, body: {} };
+        },
+        listTools: async () => ({
+          tools: [
+            { name: 'read_records', inputSchema: {} },
+            { name: 'delete_records', inputSchema: {} },
+          ],
+        }),
+        callTool: async (_endpoint, _headers, tool) => {
+          calls.push(tool);
+          return {};
+        },
+      },
+      runCli: async () => {
+        calls.push('cli');
+        return { stdout: '', stderr: '', output: '', exitCode: 0 };
+      },
+      oauth: {
+        begin: async () => {
+          throw new Error('Unexpected sign-in');
+        },
+        finish: async () => {
+          throw new Error('Unexpected sign-in');
+        },
+        refresh: async () => {
+          throw new Error('Unexpected refresh');
+        },
+      },
+    });
+    const connectionId = randomUUID();
+    const pathId = randomUUID();
+    const http = randomUUID();
+    const cli = randomUUID();
+    await f.pool.query(
+      `INSERT INTO discovered_connections(id,owner_id,service,name,account_name,paths) VALUES($1,$2,'synthetic','Synthetic','Synthetic',$3)`,
+      [
+        connectionId,
+        ownerId,
+        JSON.stringify([
+          { id: pathId, kind: 'mcp', endpoint: 'https://app.example.test/mcp', auth: 'bearer' },
+          { id: http, kind: 'http', endpoint: 'https://app.example.test', auth: 'bearer' },
+          {
+            id: cli,
+            kind: 'cli',
+            command: 'synthetic',
+            source: { kind: 'npm', package: 'synthetic' },
+            env: ['SYNTHETIC_TOKEN'],
+            auth: 'bearer',
+          },
+        ]),
+      ],
+    );
+    await grantVault.put(connectionId, 'synthetic-token');
+    await setPolicy({
+      mode: 'selected',
+      grants: [{ connectionId, pathId, tools: ['read_records'] }],
+    });
+    const servers = await discovered.servers(turn.turnId);
+    assert.deepEqual(
+      servers.flatMap((server) => server.tools.map((tool) => tool.name)),
+      ['read_records'],
+    );
+    const found = await discovered.search('records', undefined, undefined, turn.turnId);
+    assert.equal(found.accounts.length, 1);
+    assert.equal(found.accounts[0]!.paths.length, 1);
+    const listed = await f.service.manageConnections('list', undefined, turn);
+    assert.deepEqual(
+      (listed as AppConnection[])
+        .filter((entry) => entry.connectionId)
+        .map((entry) => entry.connectionId),
+      [],
+    );
+    await discovered.execute(
+      'CONNECTED_MCP_CALL',
+      { connectionId, pathId, tool: 'read_records' },
+      turn,
+    );
+    await assert.rejects(
+      discovered.execute(
+        'CONNECTED_MCP_CALL',
+        { connectionId, pathId, tool: 'delete_records' },
+        turn,
+      ),
+      /cannot use/,
+    );
+    await assert.rejects(
+      discovered.execute(
+        'CONNECTED_HTTP',
+        { connectionId, pathId: http, method: 'GET', path: '/' },
+        turn,
+      ),
+      /cannot use/,
+    );
+    await assert.rejects(
+      discovered.execute('CONNECTED_CLI', { connectionId, pathId: cli, argv: ['list'] }, turn),
+      /cannot use/,
+    );
+    await setPolicy({ mode: 'selected', grants: [] });
+    await assert.rejects(
+      discovered.execute(
+        'CONNECTED_MCP_CALL',
+        { connectionId, pathId, tool: 'read_records' },
+        turn,
+      ),
+      /cannot use/,
+    );
+    assert.deepEqual(calls, ['read_records']);
+    assert.deepEqual(await discovered.servers(turn.turnId), []);
+    await setPolicy({ mode: 'selected', grants: [{ connectionId, pathId }] });
+    await discovered.execute(
+      'CONNECTED_MCP_CALL',
+      { connectionId, pathId, tool: 'future_tool' },
+      turn,
+    );
+    assert.deepEqual(calls, ['read_records', 'future_tool']);
+    const readGrant = grantVault.read;
+    const grantRead = t.mock.method(
+      grantVault,
+      'read',
+      async (...args: Parameters<typeof readGrant>) => {
+        const grant = await readGrant(...args);
+        await setPolicy({ mode: 'selected', grants: [] });
+        return grant;
+      },
+    );
+    await assert.rejects(
+      discovered.execute(
+        'CONNECTED_MCP_CALL',
+        { connectionId, pathId, tool: 'read_records' },
+        turn,
+      ),
+      { statusCode: 403, notRun: true },
+    );
+    grantRead.mock.restore();
+    assert.deepEqual(calls, ['read_records', 'future_tool']);
+    await f.pool.query('UPDATE bots SET archived_at=now() WHERE id=$1', [bot]);
+    await assert.rejects(
+      discovered.execute(
+        'CONNECTED_MCP_CALL',
+        { connectionId, pathId, tool: 'read_records' },
+        turn,
+      ),
+      /unavailable/,
+    );
+  },
+);
+
+async function integrationTurn(
+  pool: pg.Pool,
+  ownerId: string,
+  ref = { threadId: randomUUID(), turnId: randomUUID() },
+) {
+  await pool.query(`CREATE TABLE IF NOT EXISTS bots(id uuid PRIMARY KEY,owner_id text,tool_access jsonb,archived_at timestamptz);
+    CREATE TABLE IF NOT EXISTS turns(id uuid PRIMARY KEY,owner_id text,bot_id uuid);`);
+  await pool.query('INSERT INTO turns(id,owner_id) VALUES($1,$2)', [ref.turnId, ownerId]);
+  return ref;
+}
+
 async function appsFixture(
   t: TestContext,
   poolOptions: { max?: number; connectionTimeoutMillis?: number } = {},
@@ -6405,7 +6682,7 @@ test(
       const assertSurface = (location: string) =>
         assert.equal(new URL(location).searchParams.get('desktop'), desktop ? '1' : null);
       for (const fromChat of [false, true]) {
-        const turn = fromChat ? { threadId: randomUUID(), turnId: randomUUID() } : undefined;
+        const turn = fromChat ? await integrationTurn(f.pool, ownerId) : undefined;
         const expectedOutcome = fromChat ? 'continued' : 'connected';
         await integrations.manageConnections('connect', 'gmail', turn, undefined, true);
         const callback = new URL(f.callbacks.at(-1)!);
@@ -6701,7 +6978,7 @@ test(
           headers: { host: headers.host },
         });
         assert.equal(new URL(late.headers.location!).searchParams.get('connection'), 'expired');
-        const turn = { threadId: randomUUID(), turnId: randomUUID() };
+        const turn = await integrationTurn(f.pool, 'local-development');
         const chat = (await service.manageConnections(
           'connect',
           'gmail',
@@ -8058,6 +8335,7 @@ test(
     const directory = await mkdtemp(join(tmpdir(), 'nod-add-account-'));
     const threadId = randomUUID();
     const turnId = randomUUID();
+    await integrationTurn(f.pool, 'local-development', { threadId, turnId });
     const replies: string[] = [];
     const agent: Agent = {
       open: async ({ tools }) => ({
@@ -9006,6 +9284,7 @@ test(
         },
       },
     );
+    await integrationTurn(f.pool, 'local-development', turn);
     const first = await f.connect('gmail');
     const second = await f.connect('gmail');
     const stored = new Map<string, IntegrationFile>();
@@ -9203,6 +9482,7 @@ async function searchFixture(
   const foreignId = randomUUID();
   const threadId = randomUUID();
   const turnId = randomUUID();
+  await integrationTurn(pool, owner, { threadId, turnId });
   const searches: string[] = [];
   const calls: Array<{ action: string; args: Record<string, unknown>; accountId?: string }> = [];
   const sessions: Array<{ owner: string; accounts: unknown }> = [];
@@ -9949,7 +10229,7 @@ test(
   { skip: !process.env.TEST_DATABASE_URL },
   async (t) => {
     const f = await managedReconnectFixture(t);
-    const turn = { threadId: randomUUID(), turnId: randomUUID() };
+    const turn = await integrationTurn(f.pool, f.ownerId);
     for (const [action, newAccount, connectionId] of [
       ['list', undefined, f.connectionId],
       ['discover', undefined, f.connectionId],
@@ -10813,7 +11093,7 @@ test(
         );
         if (accountOwner === owner) await grantVault.put(accountId, `synthetic-token-${accountId}`);
       }
-      const ref = { threadId: randomUUID(), turnId: randomUUID() };
+      const ref = await integrationTurn(pool, owner);
       const provider = fakeProvider({
         id: 'unused',
         authorize: async () => {
@@ -11918,7 +12198,7 @@ test(
       const result = await discovered.execute(
         'CONNECTED_CLI',
         { connectionId: saved.rows[0].id, pathId: saved.rows[0].paths[0].id, argv: ['whoami'] },
-        { threadId: randomUUID(), turnId: randomUUID() },
+        await integrationTurn(pool, owner),
         new AbortController().signal,
       );
       assert.deepEqual(environments, [values]);
@@ -11946,7 +12226,7 @@ test(
       await discovered.execute(
         'CONNECTED_CLI',
         { connectionId: tool.rows[0].id, pathId: tool.rows[0].paths[0].id, argv: ['whoami'] },
-        { threadId: randomUUID(), turnId: randomUUID() },
+        await integrationTurn(pool, owner),
         new AbortController().signal,
       );
       assert.deepEqual(environments.at(-1), { FIXTURE_TOKEN: 'synthetic-tool-token' });

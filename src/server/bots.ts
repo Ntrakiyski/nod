@@ -13,6 +13,7 @@ import {
   type Bot,
   avatarUpload,
   type BotStatus,
+  botToolAccessSchema,
 } from '../shared/bots.ts';
 import type { ModelSelection } from '../shared/models.ts';
 import { modelSelectionInput } from './models.ts';
@@ -99,6 +100,7 @@ export function createBots(options: {
       instructions: string;
       avatar: string;
       model: ModelSelection;
+      tool_access: Bot['toolAccess'];
       created_at: Date;
       status: string | null;
       question: string | null;
@@ -107,7 +109,7 @@ export function createBots(options: {
       latest_id: string | null;
       latest_at: Date | null;
     }>(
-      `SELECT b.id,b.name,b.job,b.objective,b.instructions,b.avatar,b.model,b.created_at,t.status,q.text AS question,
+      `SELECT b.id,b.name,b.job,b.objective,b.instructions,b.avatar,b.model,b.tool_access,b.created_at,t.status,q.text AS question,
          last.role AS last_role,last.text AS last_text,latest.id AS latest_id,latest.created_at AS latest_at
        FROM bots b
        LEFT JOIN LATERAL (SELECT u.id,u.status FROM turns u WHERE u.owner_id=b.owner_id AND u.bot_id=b.id
@@ -135,6 +137,7 @@ export function createBots(options: {
         instructions: row.instructions,
         avatar: row.avatar,
         model: row.model,
+        toolAccess: row.tool_access,
         createdAt: row.created_at.toISOString(),
         status,
         question: status === 'needs_you' && row.question ? line(row.question, 400) : null,
@@ -312,6 +315,52 @@ export function createBots(options: {
   }
 
   function registerRoutes(app: FastifyInstance) {
+    app.put<{ Params: { id: string } }>('/api/bots/:id/tool-access', async (request) => {
+      const id = z.uuid().parse(request.params.id);
+      const policy = botToolAccessSchema.parse(request.body);
+      await transaction(async (client) => {
+        await lockThread(client, ownerId);
+        const current = await get(client, id);
+        if (policy.mode === 'selected') {
+          for (const grant of policy.grants) {
+            if (
+              current.toolAccess.mode === 'selected' &&
+              current.toolAccess.grants.some(
+                (saved) =>
+                  saved.connectionId === grant.connectionId &&
+                  saved.pathId === grant.pathId &&
+                  (saved.tools === undefined ||
+                    (grant.tools !== undefined &&
+                      grant.tools.every((tool) => saved.tools!.includes(tool)))),
+              )
+            )
+              continue;
+            const { rows } = await client.query<{
+              paths: Array<{ id: string; kind: string }> | null;
+            }>(
+              `SELECT NULL::jsonb AS paths FROM app_connections WHERE id=$1 AND owner_id=$2
+               UNION ALL SELECT paths FROM discovered_connections WHERE id=$1 AND owner_id=$2`,
+              [grant.connectionId, ownerId],
+            );
+            const target = rows[0];
+            const path = target?.paths?.find((path) => path.id === grant.pathId);
+            if (
+              !target ||
+              (target.paths
+                ? !path || (grant.tools !== undefined && path.kind !== 'mcp')
+                : grant.pathId !== undefined)
+            )
+              throw failure('This connection or access path is unavailable.', 404);
+          }
+        }
+        await client.query(
+          'UPDATE bots SET tool_access=$3::jsonb,updated_at=now() WHERE id=$1 AND owner_id=$2',
+          [id, ownerId, JSON.stringify(policy)],
+        );
+      }, pool);
+      refresh();
+      return get(pool, id);
+    });
     app.post('/api/bots', async (request) => {
       const profile = z
         .object({

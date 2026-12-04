@@ -19,6 +19,7 @@ import type { ConnectedCli, ConnectedCliResult } from '../ports/computer.ts';
 import type { ConnectedMcpServer } from '../ports/agent.ts';
 import type { Connection } from '../shared/contracts.ts';
 import { summarizeTool } from './tool-summary.ts';
+import { BotToolAccessError, botToolAllowed, createBotToolAccess } from './bot-tool-access.ts';
 import { transaction } from './transaction.ts';
 import { logFailure } from './failure-log.ts';
 import type { createAppGrantVault } from './vault-app-grants.ts';
@@ -218,6 +219,7 @@ export async function createDiscoveredConnections(
   },
 ) {
   const owner = options.ownerId;
+  const toolAccess = createBotToolAccess(pool, owner);
   const apps = options.apps ?? bundledApps;
   function connection(path: AccessPath): AnalyticsConnection {
     return {
@@ -1441,8 +1443,14 @@ export async function createDiscoveredConnections(
     );
     return { name: row.display_name ?? name, url: `/apps?connect=${id}` };
   }
-  async function search(query: string, connectionId?: string, signal?: AbortSignal) {
+  async function search(
+    query: string,
+    connectionId?: string,
+    signal?: AbortSignal,
+    turnId?: string,
+  ) {
     signal?.throwIfAborted();
+    const policy = await toolAccess.policy(turnId);
     const terms = query
       .toLowerCase()
       .split(/[^\p{L}\p{N}]+/u)
@@ -1459,74 +1467,90 @@ export async function createDiscoveredConnections(
       )
     ).rows;
     const accounts = await Promise.all(
-      rows.map(async (row) => {
-        const paths = await Promise.all(
-          row.paths.map(async (path) => {
-            if (path.kind !== 'mcp')
-              return {
-                id: path.id,
-                kind: path.kind,
-                endpoint: path.kind === 'cli' ? path.command : path.endpoint,
-                ...(path.kind === 'http'
-                  ? {
-                      readCheck: {
-                        method: path.testMethod ?? 'GET',
-                        path: path.testPath,
-                        ...(path.testBody !== undefined ? { body: path.testBody } : {}),
-                      },
-                    }
-                  : path.testArgv
-                    ? { readCheck: { argv: path.testArgv } }
-                    : {}),
-              };
-            try {
-              const { tools: available, instructions } = await catalog(row, path, signal);
-              const accountMatch =
-                score(row.service) || score(row.name) || score(row.display_name ?? '');
-              const matching = available
-                .map((tool) => ({ tool, score: score(`${tool.name} ${tool.description ?? ''}`) }))
-                .filter((entry) => entry.score)
-                .sort((left, right) => right.score - left.score)
-                .map(({ tool }) => tool);
-              const tools =
-                matching.length || !connectionId || !accountMatch ? matching : available;
-              return {
-                id: path.id,
-                kind: path.kind,
-                endpoint: path.endpoint,
-                ...(instructions ? { instructions } : {}),
-                ...(accountMatch
-                  ? {
-                      toolNames: available.slice(0, 200).map((tool) => tool.name),
-                      toolCount: available.length,
-                    }
-                  : {}),
-                tools: tools.slice(0, 25).map((tool) => ({
-                  name: tool.name,
-                  description: tool.description,
-                  inputSchema: tool.inputSchema,
-                })),
-              };
-            } catch {
-              signal?.throwIfAborted();
-              return { id: path.id, kind: path.kind, endpoint: path.endpoint, unavailable: true };
-            }
-          }),
-        );
-        const app = apps.get(row.service);
-        return {
-          connectionId: row.id,
-          service: row.service,
-          ...(row.display_name ? { name: row.display_name } : {}),
-          accountName: row.account_name,
-          ...(app ? { description: app.description, documentation: app.contract.source } : {}),
-          paths,
-        };
-      }),
+      rows
+        .filter((row) => row.paths.some((path) => botToolAllowed(policy, row.id, path.id)))
+        .map(async (row) => {
+          const paths = await Promise.all(
+            row.paths
+              .filter((path) => botToolAllowed(policy, row.id, path.id))
+              .map(async (path) => {
+                if (path.kind !== 'mcp')
+                  return {
+                    id: path.id,
+                    kind: path.kind,
+                    endpoint: path.kind === 'cli' ? path.command : path.endpoint,
+                    ...(path.kind === 'http'
+                      ? {
+                          readCheck: {
+                            method: path.testMethod ?? 'GET',
+                            path: path.testPath,
+                            ...(path.testBody !== undefined ? { body: path.testBody } : {}),
+                          },
+                        }
+                      : path.testArgv
+                        ? { readCheck: { argv: path.testArgv } }
+                        : {}),
+                  };
+                try {
+                  const { tools: listed, instructions } = await catalog(row, path, signal);
+                  const available = listed.filter((tool) =>
+                    botToolAllowed(policy, row.id, path.id, tool.name),
+                  );
+                  const accountMatch =
+                    score(row.service) || score(row.name) || score(row.display_name ?? '');
+                  const matching = available
+                    .map((tool) => ({
+                      tool,
+                      score: score(`${tool.name} ${tool.description ?? ''}`),
+                    }))
+                    .filter((entry) => entry.score)
+                    .sort((left, right) => right.score - left.score)
+                    .map(({ tool }) => tool);
+                  const tools =
+                    matching.length || !connectionId || !accountMatch ? matching : available;
+                  return {
+                    id: path.id,
+                    kind: path.kind,
+                    endpoint: path.endpoint,
+                    ...(instructions ? { instructions } : {}),
+                    ...(accountMatch
+                      ? {
+                          toolNames: available.slice(0, 200).map((tool) => tool.name),
+                          toolCount: available.length,
+                        }
+                      : {}),
+                    tools: tools.slice(0, 25).map((tool) => ({
+                      name: tool.name,
+                      description: tool.description,
+                      inputSchema: tool.inputSchema,
+                    })),
+                  };
+                } catch {
+                  signal?.throwIfAborted();
+                  return {
+                    id: path.id,
+                    kind: path.kind,
+                    endpoint: path.endpoint,
+                    unavailable: true,
+                  };
+                }
+              }),
+          );
+          const app = apps.get(row.service);
+          return {
+            connectionId: row.id,
+            service: row.service,
+            ...(row.display_name ? { name: row.display_name } : {}),
+            accountName: row.account_name,
+            ...(app ? { description: app.description, documentation: app.contract.source } : {}),
+            paths,
+          };
+        }),
     );
     return { accounts };
   }
-  async function servers(): Promise<ConnectedMcpServer[]> {
+  async function servers(turnId?: string): Promise<ConnectedMcpServer[]> {
+    const policy = await toolAccess.policy(turnId);
     const rows = (
       await pool.query<AccountRow>(
         'SELECT * FROM discovered_connections WHERE owner_id=$1 AND NOT reconnect_required ORDER BY created_at',
@@ -1536,7 +1560,7 @@ export async function createDiscoveredConnections(
     const loaded = await Promise.all(
       rows.flatMap((row) =>
         row.paths.flatMap((path) =>
-          path.kind === 'mcp'
+          path.kind === 'mcp' && botToolAllowed(policy, row.id, path.id)
             ? [
                 catalog(row, path, AbortSignal.timeout(20_000), true).then(
                   ({ tools, instructions }): ConnectedMcpServer => ({
@@ -1546,7 +1570,9 @@ export async function createDiscoveredConnections(
                     name: row.display_name ?? row.name,
                     accountName: row.account_name,
                     ...(instructions ? { instructions } : {}),
-                    tools,
+                    tools: tools.filter((tool) =>
+                      botToolAllowed(policy, row.id, path.id, tool.name),
+                    ),
                   }),
                   () => undefined,
                 ),
@@ -1672,6 +1698,9 @@ export async function createDiscoveredConnections(
       });
     });
     const { path } = call;
+    const checkAccess = () =>
+      toolAccess.assert(turn?.turnId, row.id, path.id, call.kind === 'mcp' ? call.tool : undefined);
+    await checkAccess();
     let token: string | undefined;
     const secrets: string[] = [];
     const hide = (value: unknown) =>
@@ -1690,8 +1719,10 @@ export async function createDiscoveredConnections(
         async () => {
           signal?.throwIfAborted();
           await assertBinding(row, expectedBinding);
+          await checkAccess();
           token = await tokenFor(row, path, signal);
           await assertBinding(row, expectedBinding);
+          await checkAccess();
           signal?.throwIfAborted();
           secrets.push(token);
           const environment =
@@ -1739,7 +1770,12 @@ export async function createDiscoveredConnections(
       );
     } catch (cause) {
       signal?.throwIfAborted();
-      if (!token || cause instanceof DiscoveredConnectionError || cause instanceof z.ZodError)
+      if (
+        !token ||
+        cause instanceof BotToolAccessError ||
+        cause instanceof DiscoveredConnectionError ||
+        cause instanceof z.ZodError
+      )
         throw cause;
       const message =
         path.kind === 'http'

@@ -344,10 +344,10 @@ export interface ThreadDependencies {
   scheduleDefault?: (turnId: string) => Promise<ScheduleDefaultKey | undefined>;
   skipTurn?: (sourceId: string) => Promise<boolean>;
   accountProfile?: () => Promise<RuntimeContext['account']>;
-  connectedApps?: () => Promise<NonNullable<RuntimeContext['connectedApps']>>;
+  connectedApps?: (turnId?: string) => Promise<NonNullable<RuntimeContext['connectedApps']>>;
   localFiles?: boolean;
   computerUse?: boolean;
-  mcpServers?: () => Promise<NonNullable<RuntimeContext['mcpServers']>>;
+  mcpServers?: (turnId?: string) => Promise<NonNullable<RuntimeContext['mcpServers']>>;
   memoryContext?: () => Promise<RuntimeContext['memory']>;
   recall?: (
     text: string,
@@ -2312,9 +2312,9 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
     dependencies.memoryContext?.().catch(() => ''),
     dependencies.learnedSkills?.().catch(() => undefined),
     turn.background
-      ? dependencies.connectedApps?.()
-      : dependencies.connectedApps?.().catch(() => undefined),
-    dependencies.mcpServers?.().catch(() => undefined),
+      ? dependencies.connectedApps?.(turn.id)
+      : dependencies.connectedApps?.(turn.id).catch(() => undefined),
+    dependencies.mcpServers?.(turn.id).catch(() => undefined),
     dependencies.stoppedOutcomes?.(turn.id),
     turn.session_id === threadId
       ? pool.query<{ at: Date | null }>(
