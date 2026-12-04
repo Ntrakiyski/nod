@@ -2,6 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { chmod, link, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { taskPageId } from '../shared/app-links.ts';
 
 const token = /^[A-Za-z0-9_-]{43}$/;
 
@@ -73,6 +74,7 @@ export function registerLocalAccess(
     '/channels',
     '/settings',
     '/settings/models',
+    '/settings/internet',
     '/settings/apps',
     '/settings/memory',
     '/browser',
@@ -114,7 +116,7 @@ export function registerLocalAccess(
     }
     const pageNavigation =
       request.method === 'GET' &&
-      (pages.has(path) || /^\/payments\/[A-Za-z0-9_-]+\/?$/.test(path)) &&
+      (pages.has(path) || taskPageId(path) || /^\/payments\/[A-Za-z0-9_-]+\/?$/.test(path)) &&
       request.headers['sec-fetch-mode'] === 'navigate' &&
       request.headers['sec-fetch-dest'] === 'document';
     const state = new URLSearchParams(request.url.split('?')[1]).getAll('state');

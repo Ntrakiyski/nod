@@ -3,6 +3,7 @@ import type { TaskSuggestions } from './onboarding';
 import type { TrustBecause } from './trust';
 import type { AnswerChoices } from './answer-choices';
 import type { ModelIssue, ModelSelection, WorkKind } from './models';
+import type { Bot } from './bots';
 export type TurnStatus = 'queued' | 'running' | 'succeeded' | 'waiting' | 'failed' | 'cancelled';
 export interface Artifact {
   id: string;
@@ -59,6 +60,7 @@ export interface Message {
   cardChoice?: true;
   retryable?: boolean;
   work?: { kind: 'task' | 'schedule'; id: string; title: string; turnId?: string };
+  botId?: string | null;
 }
 export type ApprovalState = 'pending' | 'working' | 'done' | 'declined' | 'expired' | 'uncertain';
 export interface MessageApproval {
@@ -87,6 +89,7 @@ export interface VerificationRequest {
   id: string;
   turnId: string;
   kind: 'payment';
+  botId?: string | null;
 }
 export interface Turn {
   id: string;
@@ -96,10 +99,12 @@ export interface Turn {
   createdAt: string;
   finishedAt?: string | null;
   error?: string | null;
+  botId?: string | null;
 }
 export interface Activity {
   turnId: string;
   taskId: string | null;
+  botId?: string | null;
   title: string | null;
   step: string | null;
   site: string | null;
@@ -209,8 +214,16 @@ export interface VaultImportResult {
   authenticatorKeys: number;
 }
 
+export interface McpToolSummary {
+  name: string;
+  description: string;
+  operation: 'Create' | 'Read' | 'Update' | 'Delete' | 'Unknown';
+  inferred: boolean;
+}
+
 export interface Connection {
   canReconnect?: boolean;
+  managedTools?: boolean;
   canRename?: boolean;
   reconnectRequired?: boolean;
   disconnectPending?: boolean;
@@ -261,6 +274,7 @@ export interface AppState {
   chatRecovery?: { turnId: string };
   chatClearedAt?: string;
   tasks?: Task[];
+  bots?: Bot[];
   threadId: string;
   hasEarlierMessages?: boolean;
   hiddenMessageCount?: number;
@@ -297,6 +311,10 @@ export interface TaskWait {
   who: string;
   via: string;
 }
+export interface TaskAction {
+  label: string;
+  at: string;
+}
 export interface Task {
   id: string;
   title: string;
@@ -318,7 +336,10 @@ export interface Task {
   stepIndex?: number;
   revision?: number;
   appliedRevision?: number;
+  lastAction?: TaskAction | null;
+  uncertainAction?: TaskAction | null;
   model?: ModelSelection | null;
+  botId?: string | null;
   work?: WorkKind;
   scheduleModel?: ModelSelection;
 }
@@ -366,6 +387,7 @@ export interface Schedule {
   watch: string[] | null;
   model: ModelSelection | null;
   monthlyUsd: number | null;
+  botId?: string | null;
 }
 export type ScheduleObservation = {
   sourceUrl: string;

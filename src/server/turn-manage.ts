@@ -2,6 +2,10 @@ import { z } from 'zod';
 import type { ModelSelection } from '../shared/models.ts';
 import { untrustedBlock } from '../shared/untrusted.ts';
 import type { createActivityLog } from './activity-log.ts';
+import type { createActivity } from './activity.ts';
+import { botAction, botCreate, type createBots } from './bots.ts';
+import { pool } from './db.ts';
+import type { createModelService } from './models.ts';
 import { turnOrigin, type createApprovals } from './approvals.ts';
 import type { createChannels } from './channels.ts';
 import { refresh } from './events.ts';
@@ -36,6 +40,9 @@ export interface TurnManageInput {
 
 export function createTurnManage(options: {
   ownerId: string;
+  bots: ReturnType<typeof createBots>;
+  activity: ReturnType<typeof createActivity>;
+  models?: ReturnType<typeof createModelService>;
   getApprovals(): ApprovalsService;
   getTrust(): TrustService;
   getProactivity(): ProactivityService;
@@ -52,6 +59,9 @@ export function createTurnManage(options: {
 }) {
   const {
     ownerId,
+    bots,
+    activity,
+    models,
     getApprovals,
     getTrust,
     getProactivity,
@@ -73,6 +83,79 @@ export function createTurnManage(options: {
     args: Record<string, unknown>,
     { admit, signal, ...provenance }: TurnManageInput,
   ): Promise<unknown> {
+    if (action === 'bot_list') {
+      const caller = turn.chat ?? null;
+      const view = models?.view();
+      const team = {
+        bots: await (async () => {
+          const [owned, live] = await Promise.all([bots.work(), activity.current()]);
+          return (await bots.list()).map(
+            ({
+              avatar: _avatar,
+              latestReply: _latest,
+              lastMessage: _last,
+              instructions,
+              objective,
+              ...bot
+            }) => {
+              const now = live.find((item) => item.botId === bot.id && !item.background);
+              return {
+                ...bot,
+                ...(!caller || caller === bot.id ? { instructions, objective } : {}),
+                now: now?.step ?? now?.title ?? null,
+                note: `team/${bot.id}.md`,
+                ...owned(bot.id),
+              };
+            },
+          );
+        })(),
+        models: (view?.connections ?? [])
+          .filter((connection) => connection.status === 'connected')
+          .flatMap((connection) =>
+            connection.models
+              .filter((model) => !model.audio)
+              .map((model) => ({
+                connectionId: connection.id,
+                modelId: model.id,
+                name: model.name,
+                efforts: model.efforts,
+              })),
+          ),
+        nodModel: view?.selection ?? null,
+      };
+      return untrustedBlock('bot list', JSON.stringify(team));
+    }
+    if (action === 'bot_create' || action === 'bot_update') {
+      const update = action === 'bot_update' ? botAction.parse(args) : undefined;
+      const caller = turn.chat ?? null;
+      if (update && caller && update.id !== caller)
+        throw new Error(
+          'A bot can change only itself. Ask Nod, or change the bot in its settings.',
+        );
+      const target = update ?? botCreate.parse(args);
+      const botName = update ? (await bots.get(pool, update.id)).name : undefined;
+      const verdict = await getTrust().check(
+        turn,
+        `NOD_${action}`,
+        {
+          ...target,
+          ...(botName ? { botName } : {}),
+          ...(update && caller ? { askedIn: `${botName}'s own chat` } : {}),
+        },
+        signal,
+      );
+      return getApprovals().request(turn, `NOD_${action}`, target, {
+        ...provenance,
+        signal,
+        allowed: !verdict.confirm,
+        ...(verdict.confirm ? {} : { basis: verdict.basis }),
+        admit,
+        details: {
+          ...(botName ? { botName } : {}),
+          ...(verdict.confirm ? { reason: verdict.reason } : {}),
+        },
+      });
+    }
     if (action === 'prepared_list')
       return untrustedBlock('prepared work', JSON.stringify(await getProactivity().prepared(args)));
     if (action === 'prepared_update') {
@@ -135,6 +218,7 @@ export function createTurnManage(options: {
         throw new Error(
           'A scheduled run cannot create schedules. Do the work this schedule asks for in this run instead.',
         );
+      await personal.assertOwnTarget(action, args, turn.turnId);
       const prepared = action.startsWith('schedule_')
         ? await personal.prepareScheduleChange(action, args)
         : undefined;
@@ -243,6 +327,7 @@ export function createTurnManage(options: {
     }
     const turnLock = signal ? { turnId: turn.turnId, signal } : turn.turnId;
     if (action === 'skill_save' || action === 'skill_patch') {
+      if (turn.chat) throw new Error('Only Nod saves and changes skills. Use the skills you have.');
       const origin = await turnOrigin(turn.turnId);
       if (!origin || !['user', 'schedule', 'task'].includes(origin.source))
         throw new Error(
@@ -266,6 +351,7 @@ export function createTurnManage(options: {
         provenance.sourceMessageId,
         (write) => withTurnLock(turnLock, write),
         signal,
+        turn.chat ?? null,
       );
     }
     if (action === 'channels_get')

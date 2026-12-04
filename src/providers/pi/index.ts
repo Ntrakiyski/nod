@@ -79,10 +79,23 @@ function isFinalAnswer(signature: string | undefined) {
   }
 }
 
-function thinkingTitles(text: string) {
-  return [...text.matchAll(/(?:^|\n)[ \t]*\*\*([^*\n]{2,80})\*\*[ \t]*(?=\n)/g)].map((match) =>
-    match[1]!.trim(),
+function thinkingLines(text: string, titled: boolean) {
+  const titles = [...text.matchAll(/(?:^|\n)[ \t]*\*\*([^*\n]{2,80})\*\*[ \t]*(?=\n)/g)].map(
+    (match) => match[1]!.trim(),
   );
+  if (titles.length || titled) return { titled: true, lines: titles };
+  const lines = text
+    .split(/\n\s*\n/)
+    .map((paragraph) => {
+      const plain = paragraph
+        .replace(/[*`#>]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const sentence = (plain.match(/^.{12,}?[.!?:](?=\s|$)/)?.[0] ?? plain).replace(/:$/, '');
+      return sentence.length > 90 ? `${sentence.slice(0, 89).trimEnd()}…` : sentence;
+    })
+    .filter((sentence) => sentence.length >= 12);
+  return { titled: false, lines };
 }
 
 function resources(
@@ -106,7 +119,12 @@ function resources(
 
 const webExtension = fileURLToPath(import.meta.resolve('pi-web-access/dist/index.js'));
 const hiddenWebParameters = new Set(['workflow', 'proxy']);
-const webRequests = new AsyncLocalStorage<Dispatcher1Wrapper>();
+type WebRequestScope = {
+  dispatcher: Dispatcher1Wrapper;
+  exaHosts: Set<string>;
+  exaEnabled?: () => Promise<boolean>;
+};
+const webRequests = new AsyncLocalStorage<WebRequestScope>();
 let webConnections: Dispatcher1Wrapper | undefined;
 
 function publicWebRequests() {
@@ -123,9 +141,20 @@ function publicWebRequests() {
     }),
   );
   const send = globalThis.fetch;
-  globalThis.fetch = ((input, init) => {
-    const dispatcher = webRequests.getStore();
-    return send(input, dispatcher ? ({ ...init, dispatcher } as RequestInit) : init);
+  globalThis.fetch = (async (input, init) => {
+    const scope = webRequests.getStore();
+    if (!scope) return send(input, init);
+    const host = URL.parse(input instanceof Request ? input.url : String(input))?.hostname;
+    if (
+      host &&
+      scope.exaHosts.has(host.toLowerCase().replace(/\.$/, '')) &&
+      scope.exaEnabled &&
+      !(await scope.exaEnabled())
+    )
+      throw new Error(
+        'Exa web search is turned off in Settings > Internet. Use a connected search MCP.',
+      );
+    return send(input, { ...init, dispatcher: scope.dispatcher } as RequestInit);
   }) as typeof fetch;
   return webConnections;
 }
@@ -209,14 +238,15 @@ const webAccess = {
 function configureWebAccess(root: string) {
   process.env.PI_CODING_AGENT_DIR = root;
   const path = join(root, 'web-search.json');
-  let saved = {};
+  let saved: { exaBaseUrl?: unknown } = {};
   try {
-    saved = JSON.parse(readFileSync(path, 'utf8'));
+    saved = JSON.parse(readFileSync(path, 'utf8')) ?? {};
   } catch {
     saved = {};
   }
   mkdirSync(root, { recursive: true, mode: 0o700 });
   writeFileSync(path, JSON.stringify({ ...saved, ...webAccess }, null, 2) + '\n', { mode: 0o600 });
+  return typeof saved.exaBaseUrl === 'string' ? saved.exaBaseUrl : undefined;
 }
 
 type ModelUsage = { input?: number; output?: number; cost?: { total?: number } };
@@ -486,10 +516,17 @@ export function createPiAgent(options: {
   apiKey?: string;
   sessionRoot: string;
   configRoot?: string;
+  exaEnabled?: () => Promise<boolean>;
+  exaBaseUrl?: string;
   createSession?: typeof createAgentSession;
   traces?: ModelTraces;
 }): Agent {
-  configureWebAccess(options.configRoot ?? join(tmpdir(), 'nod-pi'));
+  const configuredExaUrl = configureWebAccess(options.configRoot ?? join(tmpdir(), 'nod-pi'));
+  const exaHosts = new Set(['api.exa.ai', 'mcp.exa.ai']);
+  for (const address of [configuredExaUrl, options.exaBaseUrl]) {
+    const host = address && URL.parse(address)?.hostname;
+    if (host) exaHosts.add(host.toLowerCase().replace(/\.$/, ''));
+  }
   const active = new Map<
     Awaited<ReturnType<typeof createAgentSession>>['session'],
     () => Promise<void>
@@ -1040,7 +1077,11 @@ export function createPiAgent(options: {
       await extensionLoader.reload();
       const extensions = extensionLoader.getExtensions();
       if (extensions.errors.length) throw new Error('The Pi extensions could not be loaded.');
-      const connections = publicWebRequests();
+      const webScope = {
+        dispatcher: publicWebRequests(),
+        exaHosts,
+        exaEnabled: options.exaEnabled,
+      };
       for (const extension of extensions.extensions) {
         const web = extension.path === webExtension;
         for (const [name, registered] of extension.tools) {
@@ -1082,7 +1123,7 @@ export function createPiAgent(options: {
                         workspaceOutputs(
                           () =>
                             web
-                              ? webRequests.run(connections, () =>
+                              ? webRequests.run(webScope, () =>
                                   registered.definition.execute(
                                     id,
                                     args,
@@ -1295,7 +1336,7 @@ export function createPiAgent(options: {
         early.set(call.id, started);
       };
       let textBlock: number | undefined;
-      let thinking = { index: -1, text: '', scanned: 0 };
+      let thinking = { index: -1, text: '', scanned: 0, titled: false };
       let contextExhausted = false;
       let compaction:
         { id: string; started: number; error?: string; requests: AssistantMessage[] } | undefined;
@@ -1375,7 +1416,7 @@ export function createPiAgent(options: {
         }
         if (event.type === 'message_start' && event.message.role === 'assistant') {
           textBlock = undefined;
-          thinking = { index: -1, text: '', scanned: 0 };
+          thinking = { index: -1, text: '', scanned: 0, titled: false };
           input.onEvent({ type: 'message_start' });
         }
         if (event.type === 'turn_start') input.onEvent({ type: 'turn_start' });
@@ -1409,13 +1450,20 @@ export function createPiAgent(options: {
             input.onEvent({ type: 'text_delta', text: update.delta });
           if (update.type === 'thinking_delta' || update.type === 'thinking_end') {
             if (thinking.index !== update.contentIndex)
-              thinking = { index: update.contentIndex, text: '', scanned: 0 };
+              thinking = { index: update.contentIndex, text: '', scanned: 0, titled: false };
             thinking.text =
               update.type === 'thinking_end' ? `${update.content}\n` : thinking.text + update.delta;
-            const end = thinking.text.lastIndexOf('\n') + 1;
-            if (end > thinking.scanned) {
-              for (const title of thinkingTitles(thinking.text.slice(thinking.scanned, end)))
-                input.onEvent({ type: 'thinking', title });
+            const end =
+              update.type === 'thinking_end'
+                ? thinking.text.length
+                : thinking.text.lastIndexOf('\n\n') + 2;
+            if (end > thinking.scanned + 1) {
+              const next = thinkingLines(
+                thinking.text.slice(thinking.scanned, end),
+                thinking.titled,
+              );
+              thinking.titled = next.titled;
+              for (const title of next.lines) input.onEvent({ type: 'thinking', title });
               thinking.scanned = end;
             }
           }

@@ -644,8 +644,13 @@ export function createBridgeComputer(options: {
     return result;
   }
 
-  async function* view(id: string, signal: AbortSignal): AsyncGenerator<BrowserViewFrame> {
+  async function* view(
+    id: string,
+    signal: AbortSignal,
+    viewOptions?: { watch?: boolean },
+  ): AsyncGenerator<BrowserViewFrame> {
     const threadId = threadIdentity(id);
+    const watch = viewOptions?.watch === true;
     await options.ready?.(signal);
     signal.throwIfAborted();
     if (
@@ -660,6 +665,7 @@ export function createBridgeComputer(options: {
       threadId,
       id: randomUUID(),
       namespace: options.namespace,
+      ...(watch ? { watch } : {}),
     });
     const child = options.launch({ method: 'view', threadId });
     let closed = false;
@@ -752,7 +758,7 @@ export function createBridgeComputer(options: {
         cancel();
       }
     });
-    views.set(threadId, open.add(send));
+    if (!watch) views.set(threadId, open.add(send));
     signal.addEventListener('abort', cancel, { once: true });
     cancellations.set(cancel, threadId);
     write({ type: 'request', request });

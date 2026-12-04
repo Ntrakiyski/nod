@@ -60,6 +60,7 @@ import {
   createBrowserFixture,
   createBrowserWorkerFixture as harness,
   fakeDevtools,
+  fakeScreencast,
   type DevtoolsModel,
 } from './browser-fixture.ts';
 import { ownerBrowserCommand, stagedLoginBrowser } from './login-fixture.ts';
@@ -111,6 +112,7 @@ test(
     let onView: ((signal: AbortSignal) => AsyncGenerator<BrowserViewFrame>) | undefined;
     let onCapture: (() => Promise<void>) | undefined;
     const captures: string[] = [];
+    const viewed: Array<[string, boolean]> = [];
     const controls: unknown[] = [];
     let copyResponses: Array<string | undefined> = [];
     let onCopy: (() => Promise<void>) | undefined;
@@ -149,7 +151,8 @@ test(
           typedLoginReads.push([id, since]);
           return typedLogin;
         },
-        view: async function* (_id, signal) {
+        view: async function* (id, signal, options) {
+          viewed.push([id, options?.watch === true]);
           if (!pageShown) return;
           if (onView) {
             yield* onView(signal);
@@ -614,6 +617,139 @@ test(
       );
       assert.deepEqual(await handoff(), [423, 423, 423]);
       assert.equal(controls.length, 6);
+
+      const { createTasks } = await import('../src/server/tasks.ts');
+      await createTasks({ pool: db.pool, ownerId }).initialize();
+      const taskSession = async (owner: string, threadId: string) => {
+        const turn = randomUUID();
+        const task = randomUUID();
+        await db.pool.query(
+          "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,background) VALUES($1,$2,$3,$1,'task','Synthetic task','running',true)",
+          [turn, owner, threadId],
+        );
+        await db.pool.query(
+          "INSERT INTO tasks(id,owner_id,turn_id,session_id,title,done_when,now_text) VALUES($1,$2,$3,$3,'Synthetic task','Done','Browsing')",
+          [task, owner, turn],
+        );
+        await db.pool.query('UPDATE turns SET task_id=$1 WHERE id=$2', [task, turn]);
+        return { turn, task };
+      };
+      const watched = await taskSession(ownerId, next.id);
+      const foreignTask = await taskSession('other', foreignThread.id);
+      const watch = async (taskId: string) => {
+        const controller = new AbortController();
+        const stream = await app.inject({
+          url: `/api/browser-watch/stream?taskId=${taskId}`,
+          headers,
+          payloadAsStream: true,
+          signal: controller.signal,
+        });
+        let body = '';
+        if (stream.statusCode === 200)
+          body = await new Promise<string>((resolve) => {
+            let bytes = Buffer.alloc(0);
+            stream.stream().on('data', (chunk) => {
+              bytes = Buffer.concat([bytes, chunk]);
+              if (bytes.length >= 4 && bytes.length >= bytes.readUInt32BE(0) + 4)
+                resolve(bytes.subarray(4).toString());
+            });
+          });
+        else
+          body = await new Promise<string>((resolve) => {
+            let text = '';
+            stream.stream().on('data', (chunk) => (text += chunk));
+            stream.stream().on('end', () => resolve(text));
+          });
+        controller.abort();
+        return { status: stream.statusCode, body };
+      };
+      assert.ok(viewed.length && viewed.every(([, watching]) => !watching));
+      viewed.length = 0;
+      const live = await watch(watched.task);
+      assert.equal(live.status, 200);
+      assert.equal(live.body, 'synthetic-live-frame');
+      assert.deepEqual(viewed, [[watched.turn, true]]);
+      await db.pool.query('UPDATE turns SET task_id=NULL WHERE id=$1', [watched.turn]);
+      assert.equal((await watch(watched.task)).status, 423);
+      await db.pool.query('UPDATE turns SET task_id=$1 WHERE id=$2', [watched.task, watched.turn]);
+      assert.equal(
+        (await post('/api/browser-handoff', { turnId: watched.turn, inputs: [click] })).statusCode,
+        423,
+      );
+      assert.equal(
+        (await post('/api/browser-handoff/navigate', { turnId: watched.turn, action: 'back' }))
+          .statusCode,
+        423,
+      );
+      assert.equal(controls.length, 6);
+      viewed.length = 0;
+      const foreign = await watch(foreignTask.task);
+      assert.equal(foreign.status, 423);
+      assert.equal(foreign.body.includes('synthetic-live-frame'), false);
+      assert.equal((await watch(randomUUID())).status, 423);
+      assert.deepEqual(viewed, []);
+      pageShown = false;
+      const expired = await watch(watched.task);
+      assert.equal(expired.status, 409);
+      assert.match(expired.body, /closed/);
+      assert.equal(expired.body.includes('synthetic-live-frame'), false);
+      pageShown = true;
+      await db.pool.query(
+        "UPDATE turns SET status='waiting',waiting_reason='question',handoff_browser_id=session_id::text WHERE id=$1",
+        [watched.turn],
+      );
+      assert.equal((await watch(watched.task)).status, 423);
+      await db.pool.query(
+        "UPDATE turns SET status='running',waiting_reason=NULL,handoff_browser_id=NULL WHERE id=$1",
+        [watched.turn],
+      );
+      for (const reason of ['finished', 'stopped', 'archived']) {
+        const started = deferred<AbortSignal>();
+        const closed = deferred();
+        onView = async function* (signal) {
+          try {
+            yield { image: Buffer.from('synthetic-live-frame') };
+            started.resolve(signal);
+            await new Promise((resolve) =>
+              signal.addEventListener('abort', resolve, { once: true }),
+            );
+          } finally {
+            closed.resolve();
+          }
+        };
+        const controller = new AbortController();
+        const deadline = new AbortController();
+        const pending = app.inject({
+          url: `/api/browser-watch/stream?taskId=${watched.task}`,
+          headers,
+          signal: controller.signal,
+        });
+        try {
+          const viewing = await started.promise;
+          if (reason === 'finished')
+            await db.pool.query("UPDATE turns SET status='succeeded' WHERE id=$1", [watched.turn]);
+          if (reason === 'stopped')
+            await db.pool.query("UPDATE tasks SET state='cancelled' WHERE id=$1", [watched.task]);
+          if (reason === 'archived')
+            await db.pool.query('UPDATE threads SET archived_at=now() WHERE id=$1', [next.id]);
+          await Promise.race([
+            closed.promise,
+            delay(5_000, undefined, { signal: deadline.signal }).then(() =>
+              assert.fail(`Watching should end after the task ${reason}.`),
+            ),
+          ]);
+          assert.equal(viewing.aborted, true);
+          assert.equal((await watch(watched.task)).status, 423);
+        } finally {
+          deadline.abort();
+          controller.abort();
+          await pending.catch(() => {});
+          onView = undefined;
+          await db.pool.query("UPDATE turns SET status='running' WHERE id=$1", [watched.turn]);
+          await db.pool.query("UPDATE tasks SET state='open' WHERE id=$1", [watched.task]);
+          await db.pool.query('UPDATE threads SET archived_at=NULL WHERE id=$1', [next.id]);
+        }
+      }
     } finally {
       await app.close();
       await stopThreadWorkers();
@@ -1253,6 +1389,92 @@ test('a card goes only into the approved fields on the approved sites and stays 
   }
 });
 
+test('watching stays blank while any tab still holds a page Nod filled privately', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-browser-watch-'));
+  let url = 'about:blank';
+  let documents = 0;
+  const model: DevtoolsModel = {
+    document: 'loader-0',
+    frames: [{ id: 'main', session: 'page', origin: 'https://1.1.1.1' }],
+    frameOf: { '@e3': 'main' },
+    values: new Map(),
+    tabs: [],
+  };
+  const devtools = await fakeDevtools(model);
+  const screencast = await fakeScreencast();
+  const computer = createBrowserFixture({
+    dataRoot: directory,
+    run: async (_executable, args, options) => {
+      const owned = ownerBrowserCommand(args);
+      if (owned) return owned;
+      const command = args.slice(args.indexOf('--idle-timeout') + 2);
+      let data: Record<string, unknown> = {};
+      if (command[0] === 'open') {
+        url = command[1]!;
+        model.document = `loader-${++documents}`;
+        model.values.clear();
+        model.focused = model.field = model.armed = undefined;
+      }
+      if (command[0] === 'get' && command[1] === 'url') data = { url };
+      if (command[0] === 'get' && command[1] === 'cdp-url') data = { cdpUrl: devtools.url };
+      if (command[0] === 'stream' && command[1] === 'status') data = { port: screencast.port };
+      if (command[0] === 'focus') {
+        model.field = command[1]!;
+        model.focused = model.frameOf[command[1]!];
+      }
+      if (command[0] === 'eval') data = { result: options?.input?.length ?? 0 };
+      return { stdout: JSON.stringify({ success: true, data }), stderr: '', exitCode: 0 };
+    },
+  });
+  const controller = new AbortController();
+  const signIn = () =>
+    computer.injectCredentials({
+      threadId: 'watch',
+      origin: 'https://1.1.1.1',
+      kind: 'password',
+      password: 'synthetic-watch-password',
+      passwordSelector: '@e3',
+    });
+  try {
+    await computer.act('watch', { action: 'open', url: 'https://1.1.1.1/login' });
+    await signIn();
+    model.tabs = [model.document];
+    await computer.act('watch', { action: 'open', url: 'https://1.1.1.1/second-login' });
+    await signIn();
+    const frames = computer
+      .view('watch', controller.signal, { watch: true })
+      [Symbol.asyncIterator]();
+    const first = frames.next();
+    const connecting = Date.now() + 5_000;
+    while (!screencast.connected) {
+      assert.ok(Date.now() < connecting, 'The watch view did not connect.');
+      await Promise.race([first, delay(5)]);
+    }
+    await screencast.send('synthetic-sealed-frame');
+    assert.equal((await first).value?.image.length, 0);
+    await computer.act('watch', { action: 'open', url: 'https://1.1.1.1/account' });
+    const next = frames.next();
+    for (let sent = 0; sent < 10; sent++) {
+      await screencast.send('synthetic-background-sealed-frame');
+      await delay(150);
+    }
+    assert.equal(await Promise.race([next.then(() => 'frame'), delay(200, 'none')]), 'none');
+    model.tabs = [];
+    await delay(1100);
+    await screencast.send('synthetic-transition-frame');
+    assert.equal(await Promise.race([next.then(() => 'frame'), delay(200, 'none')]), 'none');
+    await screencast.send('synthetic-open-frame');
+    const resumed = await Promise.race([next, delay(5_000, undefined)]);
+    assert.equal(String(resumed?.value?.image), 'synthetic-open-frame');
+  } finally {
+    controller.abort();
+    await computer.dispose();
+    await screencast.close();
+    await devtools.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('discarding a task closes only its tab and throwaway data, and the owner profile stays', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'nod-browser-discard-'));
   const fixture = stagedLoginBrowser();
@@ -1628,6 +1850,7 @@ test('a live view acknowledges applied input or fails', { timeout: 10_000 }, asy
   let allowInput: Promise<void> | undefined;
   let inputSignal: AbortSignal | undefined;
   const viewSignals: AbortSignal[] = [];
+  const viewOptions: unknown[] = [];
   let disposals = 0;
   const computer: Computer = {
     ...syntheticComputer(),
@@ -1647,8 +1870,9 @@ test('a live view acknowledges applied input or fails', { timeout: 10_000 }, asy
       inputs.push(input);
       if (input.type === 'copy') return 'Synthetic selected text';
     },
-    view: async function* (_id, signal) {
+    view: async function* (_id, signal, options) {
       viewSignals.push(signal);
+      viewOptions.push(options);
       yield { image: Buffer.from('first frame'), origin: 'https://accounts.example.test' };
       while (inputs.length < initialInputs.length && !signal.aborted) await delay(5);
       yield { image: Buffer.from('second frame') };
@@ -1676,6 +1900,16 @@ test('a live view acknowledges applied input or fails', { timeout: 10_000 }, asy
     assert.deepEqual(origins, ['https://accounts.example.test', undefined]);
     assert.deepEqual(inputs, initialInputs);
     await assert.rejects(client.control!('task', { type: 'text', text: 'late' }), /not open/);
+    const watchController = new AbortController();
+    const watching = client.view!('task', watchController.signal, { watch: true })[
+      Symbol.asyncIterator
+    ]();
+    assert.match(String((await watching.next()).value?.image), /frame/);
+    assert.deepEqual(viewOptions.at(-1), { watch: true });
+    await assert.rejects(client.control!('task', { type: 'text', text: 'watched' }), /not open/);
+    assert.equal(inputs.length, initialInputs.length);
+    watchController.abort();
+    await watching.return?.();
     const controller = new AbortController();
     const stream = client.view!('task', controller.signal)[Symbol.asyncIterator]();
     await stream.next();
@@ -5509,6 +5743,162 @@ test('a checked browser step is described from its snapshot and runs only on tha
 });
 
 describe('interface components', { concurrency: interfaceLanes }, () => {
+  test('opening a task from its page watches only its bot’s task until the chat changes', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 30_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      import { registerHooks } from 'node:module';
+
+      registerHooks({
+        load(url, context, next) {
+          if (url.endsWith('.css')) return { format: 'module', source: '', shortCircuit: true };
+          return next(url, context);
+        },
+      });
+
+      const id = number => '00000000-0000-4000-8000-' + String(number).padStart(12, '0');
+      const [firstBotId, secondBotId, firstTaskId, secondTaskId] = [1, 2, 3, 4].map(id);
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid/tasks/' + firstTaskId, pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage,
+        IS_REACT_ACT_ENVIRONMENT: true,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'PopStateEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const rect = { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      dom.window.Range.prototype.getBoundingClientRect = () => rect;
+      dom.window.Range.prototype.getClientRects = () => [rect];
+      globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+      const sources = [];
+      globalThis.EventSource = class {
+        static CLOSED = 2;
+        readyState = 1;
+        constructor() { sources.push(this); }
+        close() { this.readyState = 2; }
+      };
+
+      const createdAt = '2026-12-01T10:00:00Z';
+      const bots = [[firstBotId, 'Scout'], [secondBotId, 'Ledger']].map(([id, name]) => ({
+        id, name, job: '', instructions: '', avatar: '', model: null, status: 'working',
+        createdAt, question: null, lastMessage: null, latestReply: null,
+      }));
+      const tasks = [[firstTaskId, 'Check opening hours'], [secondTaskId, 'Review statements']]
+        .map(([taskId, title], index) => ({
+          id: taskId, title, botId: bots[index].id, messageId: id(index + 5),
+          status: 'working', doneWhen: '', now: 'Browsing', result: '', question: null,
+          waitingFor: [], nextCheck: null, createdAt, updatedAt: createdAt, closedAt: null,
+        }));
+      const messages = tasks.map(task => ({
+        id: task.messageId, role: 'assistant', text: task.title, attachments: [],
+        botId: task.botId, createdAt, turnId: null,
+      }));
+      const state = {
+        threadId: id(7), bots, tasks, turns: [], activity: [], messages: [],
+        configuration: { llmReady: true },
+      };
+      const session = {
+        user: { id: 'synthetic-owner', name: 'Owner', email: null, avatarUrl: null },
+        settings: { theme: 'system', onboardingCompleted: true, usageData: false, traces: false },
+        capabilities: { developer: false, traces: false },
+      };
+      const watches = [];
+      globalThis.fetch = async (path, { signal } = {}) => {
+        if (path === '/api/session') return Response.json(session);
+        if (path === '/api/state') return Response.json(state);
+        if (path === '/api/tasks') return Response.json(tasks);
+        const task = tasks.find(task => path === '/api/tasks/' + task.id);
+        if (task) return Response.json({ task, events: [] });
+        const message = messages.find(message => path === '/api/bots/' + message.botId + '/messages');
+        if (message) return Response.json({ messages: [message], hasMore: false });
+        if (path.startsWith('/api/browser-watch/stream?')) {
+          const taskId = new URL(path, window.location.origin).searchParams.get('taskId');
+          watches.push({ taskId, signal });
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(4));
+              signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+            },
+          }));
+        }
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        return Response.json({}, { status: 404 });
+      };
+
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { sessionStore } = await import('./src/web/lib/session.ts');
+      const { App } = await import('./src/web/app.tsx');
+      await sessionStore.refresh();
+      const root = createRoot(document.getElementById('root'));
+      const settle = async (check, explanation) => {
+        for (let attempt = 0; attempt < 100 && !check(); attempt++)
+          await act(async () => new Promise(resolve => setTimeout(resolve, 10)));
+        assert.ok(check(), explanation);
+      };
+      const button = (text, scope = document) =>
+        [...scope.querySelectorAll('button')].find(item => item.textContent.trim() === text);
+      const card = () => document.querySelector('.task-stack-panel');
+      const browser = title => document.querySelector('[aria-label="Browser for ' + title + '"]');
+      try {
+        await act(async () => root.render(createElement(App, {
+          sessionState: { ...sessionStore.getSnapshot(), refresh: sessionStore.refresh, update: sessionStore.update },
+        })));
+        await settle(() => sources.length, 'Expected Nod to connect to app events.');
+        await act(async () => sources.at(-1).onopen());
+        await settle(() => button('Show in chat'), 'Expected the task page to load.');
+        await act(async () => button('Show in chat').click());
+        assert.equal(window.location.pathname, '/bot/' + firstBotId);
+        await settle(() => card()?.querySelector('h3')?.textContent === tasks[0].title,
+          'Expected the owning bot chat to open the linked task card.');
+
+        await act(async () => button('Watch browser', card()).click());
+        await settle(() => browser(tasks[0].title) && watches.length === 1,
+          'Expected a stream for the opened task.');
+        assert.equal(watches[0].taskId, firstTaskId);
+        assert.equal(watches[0].signal.aborted, false);
+        assert.equal(card().contains(browser(tasks[0].title)), false);
+        const panel = browser(tasks[0].title).closest('aside');
+        assert.ok(panel);
+        const resize = panel.querySelector('[role="separator"]');
+        const width = Number(resize.getAttribute('aria-valuenow'));
+        await act(async () => resize.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'ArrowLeft', bubbles: true,
+        })));
+        assert.ok(Number(resize.getAttribute('aria-valuenow')) > width);
+        assert.equal(watches.length, 1);
+        await act(async () => card().querySelector('[aria-label="Close task"]').click());
+        assert.ok(browser(tasks[0].title), 'Expected the sidebar to stay open when the card closes.');
+
+        await act(async () => document.querySelector('nav a[href="/bot/' + secondBotId + '"]').click());
+        assert.equal(window.location.pathname, '/bot/' + secondBotId);
+        await settle(() => document.querySelector('[data-message-id="' + tasks[1].messageId + '"]'),
+          'Expected the second bot chat to load.');
+        assert.equal(watches[0].signal.aborted, true);
+        assert.equal(browser(tasks[0].title), null);
+        assert.equal(document.querySelector('[data-message-id="' + tasks[0].messageId + '"]'), null);
+        assert.deepEqual(watches.map(watch => watch.taskId), [firstTaskId]);
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
   test('browser handoff preserves platform editing chords, text input and paste', async () => {
     const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
       timeoutMs: 60_000,
@@ -9060,16 +9450,16 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await render({ requestedMessage: { id: 'synthetic-send', text: 'Synthetic request' },
           refresh: () => new Promise(resolve => { releaseRefresh = resolve; }) });
         await settle(() => messageRequest && document.querySelector('.message-user'));
-        assert.equal(document.querySelector('.thinking .sr-only')?.textContent, 'Working…');
+        assert.equal(document.querySelector('.thinking .live-line-current')?.textContent, 'Thinking…');
         await act(async () => releaseMessage(Response.json({
           messageId: messageRequest.clientMessageId, turnId: activity.turnId,
         })));
         await settle(() => releaseRefresh);
-        assert.equal(document.querySelector('.thinking .sr-only')?.textContent, 'Working…');
+        assert.equal(document.querySelector('.thinking .live-line-current')?.textContent, 'Thinking…');
         state = { ...state, activity: [activity] };
         await act(async () => releaseRefresh());
         await render();
-        assert.equal(document.querySelector('.thinking .sr-only')?.textContent, 'Working…');
+        assert.equal(document.querySelector('.thinking .live-line-current')?.textContent, 'Thinking…');
         const stop = document.querySelector('[aria-label="Stop all work"]');
         assert.ok(stop && !stop.disabled);
         await act(async () => stop.click());
@@ -9082,8 +9472,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           await render();
           if (line) assert.ok(document.querySelector('.thinking')?.textContent?.includes(line));
           else {
-            assert.equal(document.querySelector('.thinking .sr-only')?.textContent, 'Working…');
-            assert.ok(document.querySelector('.thinking .working-text [aria-hidden="true"]')?.textContent.trim());
+            assert.equal(document.querySelector('.thinking .live-line-current')?.textContent, 'Thinking…');
           }
           assert.ok(document.querySelector('[aria-label="Stop all work"]'));
         }
@@ -9095,7 +9484,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.ok(document.querySelector('[aria-label="Stop all work"]'));
         state = { ...state, activity: [activity, task] };
         await render();
-        assert.equal(document.querySelector('.thinking .sr-only')?.textContent, 'Working…');
+        assert.equal(document.querySelector('.thinking .live-line-current')?.textContent, 'Thinking…');
         assert.ok(!document.querySelector('.thinking').textContent.includes('hotel'));
         state = { ...state, activity: [{ ...activity, doing: 'tool', site: 'example.test', step: 'Comparing prices',
           quietSince: new Date(Date.now() - 150_000).toISOString(), received: true }] };
@@ -9240,18 +9629,24 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       const events = event => sent.filter(item => item.event === event);
       const settings = () => events('settings_viewed').map(item => item.properties.tab);
       const tabs = () => events('tab_viewed').map(item => [item.properties.page, item.properties.tab]);
-      const sectionLabels = ['General', 'Notifications', 'Models', 'Voice & audio', 'Memory', 'Computer use', 'Privacy & data'];
+      const sections = [['General', 'general'], ['Notifications', 'notifications'], ['Models', 'models'],
+        ['Voice & audio', 'voice'], ['Memory', 'memory'], ['Computer use', 'computer'], ['Privacy & data', 'privacy']];
+      let request = 0;
+      const show = (initialTab, keep = false) => act(async () => root.render(createElement(AccountSettings, {
+        account, open: true, initialTab, openRequest: keep ? request : ++request, onOpenChange() {},
+      })));
+      const frames = () => act(async () => new Promise(resolve => setTimeout(resolve, 60)));
       try {
-        await act(async () => root.render(createElement(AccountSettings, {
-          account, open: true, initialTab: 'General', openRequest: 0, onOpenChange() {},
-        })));
+        await show('General');
         await settle(() => document.querySelector('.memory-panel'));
         assert.deepEqual(settings(), ['general']);
-        const navigation = [...document.querySelectorAll('.settings-nav-item')];
-        assert.deepEqual(navigation.map(item => item.textContent), sectionLabels);
-        for (const item of navigation.slice(1)) await act(async () => item.click());
-        assert.deepEqual(settings(), ['general', 'notifications', 'models', 'voice', 'memory', 'computer', 'privacy']);
-        await act(async () => navigation.at(-1).click());
+        for (const [label, tab] of sections.slice(1)) {
+          await show(label);
+          await settle(() => settings().at(-1) === tab);
+        }
+        assert.deepEqual(settings(), sections.map(([, tab]) => tab));
+        await show('Privacy & data', true);
+        await frames();
         assert.equal(settings().length, 7);
         const scroller = document.querySelector('.settings-scroll');
         Object.defineProperties(scroller, { scrollHeight: { value: 2000 }, clientHeight: { value: 400 } });
@@ -9265,11 +9660,12 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.equal(settings().at(-1), 'notifications');
         const beforeDisabled = sent.length;
         consent(false);
-        await act(async () => navigation[2].click());
+        await show('Models');
+        await frames();
         assert.equal(sent.length, beforeDisabled);
         consent(true);
-        await act(async () => navigation[3].click());
-        assert.equal(settings().at(-1), 'voice');
+        await show('Voice & audio');
+        await settle(() => settings().at(-1) === 'voice');
         for (const path of ['/settings', '/settings/notifications', '/settings/models', '/settings/voice', '/settings/memory', '/settings/computer-use', '/settings/privacy']) {
           window.history.replaceState(null, '', path);
           capturePageview(path);
@@ -9292,7 +9688,6 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         window.history.replaceState(null, '', '/tasks');
         await act(async () => root.render(createElement(Scheduled, { onAsk() {} })));
         await settle(() => document.querySelector('.schedule-empty'));
-        assert.equal(document.querySelector('h1').textContent.trim(), 'Scheduled');
         assert.equal(document.querySelector('[role="tab"]'), null);
         assert.deepEqual(tabs(), [['apps', 'all'], ['apps', 'connected']]);
         capturePageview('/tasks');

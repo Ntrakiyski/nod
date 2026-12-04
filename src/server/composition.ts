@@ -1,4 +1,4 @@
-import { transaction } from './transaction.ts';
+import { transaction, afterCommit } from './transaction.ts';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
@@ -155,7 +155,7 @@ import {
 import { localArtifacts } from './artifacts.ts';
 import { memoryFileName, memoryMarkdown } from '../shared/memory-export.ts';
 import { createChannels } from './channels.ts';
-import { channelConnected, createPhoneOffer } from './phone-offer.ts';
+import { createPhoneOffer } from './phone-offer.ts';
 import { createSleepNotice } from './sleep-notice.ts';
 import { createChannelSettings, managedChannelEnvironment } from './channel-settings.ts';
 import { createChannelMedia } from './channel-media.ts';
@@ -178,6 +178,7 @@ import { createPostgresObjectStore } from './object-storage.ts';
 import { loadPrivacyNoticeFile, registerPrivacyNotice } from './privacy.ts';
 import { createDocumentation } from './documentation.ts';
 import { initializeDatabase, pool } from './db.ts';
+import { exaSearchEnabled, registerInternetSettings } from './internet-settings.ts';
 import { events, refresh } from './events.ts';
 import { createIntegrations } from './integrations.ts';
 import { createApprovalTargetVerifier } from './approval-targets.ts';
@@ -213,6 +214,7 @@ import {
   enqueueTurn,
   initializeThreads,
   lockThread,
+  turnChat,
   reactToAssistantMessage,
   resumeAfterConnection,
   resumeAfterPayment,
@@ -227,6 +229,7 @@ import {
 import type { VaultActivityReason } from '../shared/contracts.ts';
 import { createTriage, getPreferences } from './triage.ts';
 import { createTasks } from './tasks.ts';
+import { botAction, botChange, botCreate, createBots } from './bots.ts';
 import { createActivity, createActivityLine } from './activity.ts';
 import {
   checkedKeyStore,
@@ -535,6 +538,8 @@ export function createDefaultAdapters(
       model,
       sessionRoot: join(dataRoot, 'sessions'),
       configRoot: join(dataRoot, 'pi'),
+      exaEnabled: () => exaSearchEnabled(pool, ownerId),
+      exaBaseUrl: env.EXA_BASE_URL,
       traces,
     }),
     computer: createContainerBrowserComputer({
@@ -1241,6 +1246,24 @@ async function initializeApplication(
       : {}),
   });
   await tasks.initialize();
+  const bots = createBots({
+    pool,
+    ownerId,
+    nodModel: () => adapters.models?.view().selection ?? null,
+    clearBrowser: (id) => adapters.computer.clear(id),
+    removeSchedule: (id) => personal.removeSchedule(id),
+    removeMemory: (id) => memory.dropBot(id),
+    retireWorkspace: async (bot) => {
+      const thread = await pool.query<{ id: string }>(
+        'SELECT id FROM threads WHERE owner_id=$1 AND archived_at IS NULL',
+        [ownerId],
+      );
+      if (thread.rows[0]) await workspace.retireBot?.(thread.rows[0].id, bot);
+    },
+    ...(adapters.models
+      ? { validateModel: (choice: ModelSelection) => adapters.models!.validateChoice(choice) }
+      : {}),
+  });
   async function describeModelChoice(input: Record<string, unknown>) {
     const models = adapters.models;
     if (!models) return undefined;
@@ -1310,6 +1333,7 @@ async function initializeApplication(
     sweep: async () => {
       await sweepArtifacts();
       await sweepTurns({ desktop: desktopMode });
+      await bots.retire();
       await tasks.wakeDue().catch((error) => logFailure('task_wake', error));
     },
     minute: async () => {
@@ -1620,103 +1644,122 @@ async function initializeApplication(
         'NOD_schedule_create',
         'NOD_schedule_update',
       ].includes(action);
+      const botWrite = action.startsWith('NOD_bot_');
       const lockedWrite =
         action === 'NOD_limits_update' ||
         action === 'NOD_model_select' ||
         action.startsWith('NOD_memory_') ||
         action === 'NOD_notification_preferences_update';
-      const result = await (action === 'NOD_browser'
-        ? replayBrowserStep(args, provenance)
-        : action === 'NOD_vault_allow'
-          ? vaultAccess.allow(args)
-          : action === 'NOD_bug_report_send'
-            ? readyDrafts().sendDraft(
-                String(args.draftId),
-                null,
-                () => provenance.signal?.aborted === true,
-              )
-            : action === 'NOD_limits_update'
-              ? withTurnLock(turnLock, (client) => ledger.setLimits(args, 'agent', client))
-              : scheduleWrite
-                ? transaction(
-                    async (client) => {
-                      if ((await lockThread(client)).id !== provenance.threadId)
-                        throw Object.assign(
-                          new Error('The instruction conversation is no longer active.'),
-                          { notRun: true },
-                        );
-                      return withTurnLock(
-                        turnLock,
-                        (locked) =>
-                          personal.manage(action.slice('NOD_'.length), args, provenance, {
-                            client: locked,
-                          }),
-                        client,
-                      );
-                    },
-                    pool,
-                    provenance.signal,
-                  )
-                : lockedWrite
-                  ? withTurnLock(turnLock, (client) =>
-                      personal.manage(action.slice('NOD_'.length), args, provenance, {
-                        client,
-                        ...(provenance.details?.currentNotificationRule === undefined
-                          ? {}
-                          : {
-                              expectedNotificationRule: String(
-                                provenance.details.currentNotificationRule,
-                              ),
+      const result = await (botWrite
+        ? withTurnLock(turnLock, async (client) => {
+            if (action === 'NOD_bot_create') {
+              const id = await bots.create(client, botCreate.parse(args));
+              afterCommit(client, refresh);
+              return { id, name: (await bots.get(client, id)).name };
+            }
+            const id = z.uuid().parse(args.id);
+            const { id: _id, ...change } = args;
+            await bots.update(client, id, botChange.parse(change));
+            afterCommit(client, refresh);
+            const { avatar: _avatar, ...updated } = await bots.get(client, id);
+            return updated;
+          })
+        : action === 'NOD_browser'
+          ? replayBrowserStep(args, provenance)
+          : action === 'NOD_vault_allow'
+            ? vaultAccess.allow(args)
+            : action === 'NOD_bug_report_send'
+              ? readyDrafts().sendDraft(
+                  String(args.draftId),
+                  null,
+                  () => provenance.signal?.aborted === true,
+                )
+              : action === 'NOD_limits_update'
+                ? withTurnLock(turnLock, (client) => ledger.setLimits(args, 'agent', client))
+                : scheduleWrite
+                  ? transaction(
+                      async (client) => {
+                        if ((await lockThread(client)).id !== provenance.threadId)
+                          throw Object.assign(
+                            new Error('The instruction conversation is no longer active.'),
+                            { notRun: true },
+                          );
+                        return withTurnLock(
+                          turnLock,
+                          (locked) =>
+                            personal.manage(action.slice('NOD_'.length), args, provenance, {
+                              client: locked,
                             }),
-                        ...(provenance.details?.currentRules === undefined
-                          ? {}
-                          : { expectedRules: String(provenance.details.currentRules) }),
-                      }),
+                          client,
+                        );
+                      },
+                      pool,
+                      provenance.signal,
                     )
-                  : action.startsWith('NOD_')
-                    ? personal.manage(action.slice('NOD_'.length), args, provenance)
-                    : (async () => {
-                        integrations.serviceWait('action', action);
-                        const turn = { threadId: provenance.threadId, turnId: provenance.turnId };
-                        const { verifiedBinding, validateCalendar } =
-                          await approvalTargets.verifyConfirmedTarget(action, args, provenance);
-                        const ready = hasWorkspaceFiles(args)
-                          ? await integrations
-                              .prepare(ownerId, action, args, turn, provenance.signal)
-                              .catch((error: unknown) => {
-                                throw Object.assign(
-                                  error instanceof Error ? error : new Error(String(error)),
-                                  { notRun: true },
+                  : lockedWrite
+                    ? withTurnLock(turnLock, (client) =>
+                        personal.manage(action.slice('NOD_'.length), args, provenance, {
+                          client,
+                          ...(provenance.details?.currentNotificationRule === undefined
+                            ? {}
+                            : {
+                                expectedNotificationRule: String(
+                                  provenance.details.currentNotificationRule,
+                                ),
+                              }),
+                          ...(provenance.details?.currentRules === undefined
+                            ? {}
+                            : { expectedRules: String(provenance.details.currentRules) }),
+                        }),
+                      )
+                    : action.startsWith('NOD_')
+                      ? personal.manage(action.slice('NOD_'.length), args, provenance)
+                      : (async () => {
+                          integrations.serviceWait('action', action);
+                          const turn = { threadId: provenance.threadId, turnId: provenance.turnId };
+                          const { verifiedBinding, validateCalendar } =
+                            await approvalTargets.verifyConfirmedTarget(action, args, provenance);
+                          const ready = hasWorkspaceFiles(args)
+                            ? await integrations
+                                .prepare(ownerId, action, args, turn, provenance.signal)
+                                .catch((error: unknown) => {
+                                  throw Object.assign(
+                                    error instanceof Error ? error : new Error(String(error)),
+                                    { notRun: true },
+                                  );
+                                })
+                            : args;
+                          const result = await integrations.executeApproved(
+                            ownerId,
+                            action,
+                            ready,
+                            turn,
+                            provenance.signal,
+                            verifiedBinding,
+                            validateCalendar,
+                          );
+                          await ledger.action(
+                            provenance.turnId,
+                            action,
+                            provenance.basis ?? { kind: 'approved' },
+                            actionTarget(action, args, provenance.details),
+                            objectIds(result),
+                          );
+                          return privateEmailResult(
+                            (
+                              await saveIntegrationFiles(result, async (file) => {
+                                const name = `${randomUUID()}-${basename(file.name)}`;
+                                await workspace.writeArtifact(
+                                  provenance.threadId,
+                                  name,
+                                  file.bytes,
                                 );
+                                return name;
                               })
-                          : args;
-                        const result = await integrations.executeApproved(
-                          ownerId,
-                          action,
-                          ready,
-                          turn,
-                          provenance.signal,
-                          verifiedBinding,
-                          validateCalendar,
-                        );
-                        await ledger.action(
-                          provenance.turnId,
-                          action,
-                          provenance.basis ?? { kind: 'approved' },
-                          actionTarget(action, args, provenance.details),
-                          objectIds(result),
-                        );
-                        return privateEmailResult(
-                          (
-                            await saveIntegrationFiles(result, async (file) => {
-                              const name = `${randomUUID()}-${basename(file.name)}`;
-                              await workspace.writeArtifact(provenance.threadId, name, file.bytes);
-                              return name;
-                            })
-                          ).value,
-                          mailCheck,
-                        );
-                      })());
+                            ).value,
+                            mailCheck,
+                          );
+                        })());
       if (action.startsWith('NOD_') && action !== 'NOD_vault_allow')
         await ledger.action(
           provenance.turnId,
@@ -1735,6 +1778,8 @@ async function initializeApplication(
       )
         return;
       if (action === 'NOD_limits_update') limitsInput.parse(args);
+      else if (action === 'NOD_bot_create') botCreate.parse(args);
+      else if (action === 'NOD_bot_update') await bots.get(pool, botAction.parse(args).id);
       else if (action.startsWith('NOD_')) {
         if (
           ['NOD_schedule_update', 'NOD_schedule_pause', 'NOD_schedule_cancel'].includes(action) &&
@@ -2320,7 +2365,7 @@ async function initializeApplication(
         if (request?.action === 'start' && request.model) {
           const current = (
             await pool.query<{ proactive: boolean; chat: boolean }>(
-              'SELECT proactive,session_id=thread_id AS chat FROM turns WHERE id=$1 AND owner_id=$2',
+              'SELECT proactive,session_id IN (thread_id,bot_id) AS chat FROM turns WHERE id=$1 AND owner_id=$2',
               [turn.turnId, ownerId],
             )
           ).rows[0];
@@ -2491,6 +2536,9 @@ async function initializeApplication(
       audioReplies: async () => (await speechPreferences.get()).speechReply,
       manage: createTurnManage({
         ownerId,
+        bots,
+        activity,
+        models: adapters.models,
         getApprovals: () => approvals,
         getTrust: () => trust,
         getProactivity: () => proactivity,
@@ -2738,6 +2786,7 @@ async function initializeApplication(
     attributeAudioUsage: ledger.attributeMediaUsage,
     verification: chatVerification,
     taskLedger: tasks.read,
+    bots: { list: () => bots.list() },
     forgetLearned: devTools ? async () => void (await memory.control({ clear: true })) : undefined,
     activity: activity.current,
     planningTasks: onboardingSuggestions.planning,
@@ -2853,6 +2902,7 @@ async function initializeApplication(
   integrations.registerRoutes(app);
   localFiles.registerRoutes(app);
   computerUse.registerRoutes(app);
+  registerInternetSettings(app, pool, ownerId);
   personal.registerRoutes(app);
   scheduleIdeas.registerRoutes(app);
   phoneOffer.registerRoutes(app);
@@ -2860,6 +2910,7 @@ async function initializeApplication(
   onboardingSuggestions.registerRoutes(app);
   onboardingProfile.registerRoutes(app);
   tasks.registerRoutes(app);
+  bots.registerRoutes(app);
   triage.registerRoutes(app);
   let channelSettings: Awaited<ReturnType<typeof createChannelSettings>> | undefined;
   let lastChannelObservation: { consentVersion: number; signature: string } | undefined;

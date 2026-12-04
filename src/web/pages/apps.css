@@ -137,3 +137,99 @@
     justify-self: start;
   }
 }
+
+.app-card-with-tools {
+  position: relative;
+}
+.app-tools-trigger {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.app-tools-trigger:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.app-card-with-tools .integration-card-actions {
+  position: relative;
+}
+.app-card-with-tools:has(.app-tools-trigger:hover) {
+  border-color: var(--muted-foreground);
+}
+.dialog-content.mcp-tools-dialog {
+  width: min(760px, calc(100vw - 32px));
+  max-width: none;
+}
+.mcp-tools-table-wrap {
+  max-height: min(58vh, 560px);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.mcp-tools-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--text-control);
+  text-align: left;
+}
+.mcp-tools-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  white-space: nowrap;
+}
+.mcp-tools-table :is(th, td) {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.mcp-tools-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+.mcp-tools-table tbody th {
+  width: 32%;
+  font-weight: 400;
+}
+.mcp-tools-table tbody td:last-child {
+  white-space: nowrap;
+}
+.mcp-tools-inferred {
+  display: block;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.mcp-tool-groups {
+  display: grid;
+  gap: 8px;
+}
+.mcp-tool-groups details {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.mcp-tool-groups summary {
+  padding: 10px 12px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.mcp-tool-groups summary:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  border-radius: 12px;
+}
+.mcp-tool-group-count {
+  float: right;
+  margin-left: 8px;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+.mcp-tool-groups .mcp-tools-table-wrap {
+  border-width: 1px 0 0;
+  border-radius: 0 0 12px 12px;
+}

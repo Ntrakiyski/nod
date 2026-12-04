@@ -4688,8 +4688,9 @@ test(
 async function createFixtureTables(pool: pg.Pool, owner: string) {
   await pool.query(`${locksTable};
     CREATE TABLE threads(id uuid PRIMARY KEY,owner_id text NOT NULL,status text NOT NULL DEFAULT 'idle',created_at timestamptz NOT NULL DEFAULT now(),archived_at timestamptz);
-    CREATE TABLE turns(id uuid PRIMARY KEY,parent_turn_id uuid,owner_id text NOT NULL,thread_id uuid NOT NULL REFERENCES threads(id),message_id uuid,source text NOT NULL DEFAULT 'user',source_id text UNIQUE,channel text NOT NULL DEFAULT 'web',channel_source_id text,status text NOT NULL DEFAULT 'queued',waiting_reason text,handoff_browser_id text,background boolean NOT NULL DEFAULT false,withdrawn boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now(),started_at timestamptz,finished_at timestamptz,session_id uuid GENERATED ALWAYS AS (CASE WHEN background THEN id ELSE thread_id END) STORED);
-    CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text NOT NULL,role text NOT NULL,text text NOT NULL,thread_id uuid REFERENCES threads(id),turn_id uuid REFERENCES turns(id),attachments jsonb NOT NULL DEFAULT '[]',presentation jsonb,answer_choices jsonb,reply_to_message_id uuid,delivered_channel text,approval_answer boolean,assistant_reaction text,assistant_reacted_at timestamptz,hidden_at timestamptz,created_at timestamptz NOT NULL DEFAULT now())`);
+    CREATE TABLE bots(id uuid PRIMARY KEY,owner_id text NOT NULL,name text NOT NULL DEFAULT '',job text NOT NULL DEFAULT '',instructions text NOT NULL DEFAULT '',created_at timestamptz NOT NULL DEFAULT now(),archived_at timestamptz);
+    CREATE TABLE turns(id uuid PRIMARY KEY,parent_turn_id uuid,bot_id uuid,owner_id text NOT NULL,thread_id uuid NOT NULL REFERENCES threads(id),message_id uuid,source text NOT NULL DEFAULT 'user',source_id text UNIQUE,channel text NOT NULL DEFAULT 'web',channel_source_id text,status text NOT NULL DEFAULT 'queued',waiting_reason text,handoff_browser_id text,background boolean NOT NULL DEFAULT false,withdrawn boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now(),started_at timestamptz,finished_at timestamptz,session_id uuid GENERATED ALWAYS AS (CASE WHEN background THEN id ELSE thread_id END) STORED);
+    CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text NOT NULL,role text NOT NULL,text text NOT NULL,thread_id uuid REFERENCES threads(id),turn_id uuid REFERENCES turns(id),attachments jsonb NOT NULL DEFAULT '[]',presentation jsonb,answer_choices jsonb,reply_to_message_id uuid,delivered_channel text,approval_answer boolean,assistant_reaction text,assistant_reacted_at timestamptz,hidden_at timestamptz,bot_id uuid,created_at timestamptz NOT NULL DEFAULT now())`);
   const threadId = randomUUID();
   await pool.query('INSERT INTO threads(id,owner_id) VALUES($1,$2)', [threadId, owner]);
   return threadId;
@@ -4965,6 +4966,57 @@ test('channel presentation isolates private links from the model and rejects uns
     }),
   );
   await assert.rejects(channelReply('/credentials/request-id', { threadId: 'owned-thread' }));
+});
+
+test('a task message that needs Nod links to that task page in a chat app', async () => {
+  const taskId = randomUUID();
+  const link = `https://nod.n8n.io/docs/open/#/tasks/${taskId}`;
+  const inputs: unknown[] = [];
+  const handoff = await channelReply('Take over the synthetic checkout page.', {
+    threadId: 'owned-thread',
+    browserHandoff: true,
+    taskId,
+    present: async (_thread, input) => {
+      inputs.push(input);
+      return `Continua [aqui](/tasks/${taskId}).`;
+    },
+  });
+  assert.deepEqual(inputs.at(-1), {
+    kind: 'delivery',
+    text: 'Take over the synthetic checkout page.',
+    attachments: 'none',
+    secureAction: true,
+    continueAt: `/tasks/${taskId}`,
+  });
+  assert.equal(handoff.split(link).length, 2);
+  const missing = await channelReply('Open the synthetic file in Nod.', {
+    threadId: 'owned-thread',
+    hasAttachments: true,
+    taskId,
+    present: async () => 'Abre o ficheiro na Nod.',
+  });
+  assert.equal(missing, `Abre o ficheiro na Nod.\n\n${link}`);
+  const ordinary = await channelReply('The synthetic report is ready.', {
+    threadId: 'owned-thread',
+    taskId,
+    present: async () => assert.fail('Ordinary task text needs no presentation'),
+  });
+  assert.equal(ordinary, 'The synthetic report is ready.');
+  const untasked = await channelReply('Take over the synthetic checkout page.', {
+    threadId: 'owned-thread',
+    browserHandoff: true,
+    present: async (_thread, input) => {
+      inputs.push(input);
+      return 'Continua na Nod.';
+    },
+  });
+  assert.equal(untasked, 'Continua na Nod.');
+  assert.equal((inputs.at(-1) as { continueAt?: string }).continueAt, undefined);
+  for (const value of [`/tasks/${taskId}/stop`, `/tasks/${taskId}?approve=yes`, '/tasks/not-an-id'])
+    assert.doesNotMatch(
+      await channelReply(`[Task](${value})`, { threadId: 'owned-thread' }),
+      /nod\.n8n\.io/,
+    );
 });
 
 test(

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowDown,
   ArrowUpRight,
@@ -11,11 +11,16 @@ import {
   LoaderCircle,
   MessageCircle,
 } from 'lucide-react';
+import { ChatBot, focusMessage } from '../lib/bots';
 import { captureAnalytics } from '../lib/analytics';
 import { errorMessage, post } from '../lib/api';
+import { formatDateTime, useDateFormat } from '../lib/date-format';
 import type { Activity, Task } from '../../shared/contracts';
+import { taskNext, taskNextLabels } from '../../shared/task-status';
+import { useTaskBrowser } from './browser-watch';
 import { LiveLine } from './live-line';
 import { MessageText } from './message';
+import { TaskActivity } from './task-activity';
 
 const started = (task: Task) => task.status === 'queued' || task.status === 'working';
 const recentDoneMs = 24 * 60 * 60 * 1000;
@@ -51,10 +56,6 @@ function lastLine(thinking: HTMLElement) {
   return lines.at(-1);
 }
 
-function focusMessage(messageId: string) {
-  window.dispatchEvent(new CustomEvent('nod:focus-message', { detail: { messageId } }));
-}
-
 export function TaskLine({
   tasks,
   live,
@@ -66,6 +67,7 @@ export function TaskLine({
   clearedAt?: string | null;
   card(task: Task, close: () => void, back?: () => void): ReactNode;
 }) {
+  const botId = useContext(ChatBot);
   const running = new Set(live.flatMap((item) => (item.taskId ? [item.taskId] : [])));
   const active = tasks
     .filter(
@@ -351,7 +353,7 @@ export function TaskLine({
                         onClick={() => {
                           if (!targetId) return;
                           captureAnalytics('task_action', { action: 'show_in_chat' });
-                          focusMessage(targetId);
+                          focusMessage(targetId, task.botId ?? botId);
                           setView(null);
                         }}
                       >
@@ -392,9 +394,13 @@ export function TaskStackCard({
   onClose(): void;
   onBack?(): void;
 }) {
+  const botId = useContext(ChatBot);
+  const dateFormat = useDateFormat();
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState('');
   const [details, setDetails] = useState(false);
+  const browser = useTaskBrowser();
+  const watching = browser?.taskId === task.id;
   const steps = task.steps ?? [];
   const index = task.status === 'done' ? steps.length : Math.min(task.stepIndex ?? 0, steps.length);
   const closed = task.status === 'done' || task.status === 'cancelled';
@@ -407,8 +413,10 @@ export function TaskStackCard({
         : task.status === 'failed'
           ? task.messageId
           : null;
+  const next = taskNext(task);
+  const { lastAction, uncertainAction } = task;
   return (
-    <article className="task-stack-panel" data-status={task.status}>
+    <article className="task-stack-panel" data-status={task.status} data-analytics-private>
       <header className="task-stack-panel-head">
         {onBack && (
           <button
@@ -446,6 +454,21 @@ export function TaskStackCard({
           <MessageText text={task.result} />
         </div>
       )}
+      {next && (
+        <div className="task-stack-details">
+          <span className="task-stack-details-head">Next for you</span>
+          <p>{taskNextLabels[next]}</p>
+        </div>
+      )}
+      {uncertainAction && (
+        <div className="task-stack-details">
+          <span className="task-stack-details-head">May have run</span>
+          <p>
+            {uncertainAction.label} · {formatDateTime(uncertainAction.at, dateFormat)}. Check it
+            before asking again.
+          </p>
+        </div>
+      )}
       {live && task.status !== 'needs_you' && task.status !== 'failed' && !closed && (
         <p className="task-stack-now">
           <LiveLine item={live} history={false} />
@@ -468,10 +491,29 @@ export function TaskStackCard({
         !closed &&
         task.now && <p className="task-stack-now">{task.now}</p>
       )}
-      {details && task.doneWhen && (
-        <div className="task-stack-details" id={`task-details-${task.id}`}>
-          <span className="task-stack-details-head">Done when</span>
-          <p>{task.doneWhen}</p>
+      {(task.revision ?? 0) > (task.appliedRevision ?? 0) && (
+        <p className="task-stack-now">Owner update queued</p>
+      )}
+      {details && (
+        <div id={`task-details-${task.id}`}>
+          {task.doneWhen && (
+            <div className="task-stack-details">
+              <span className="task-stack-details-head">Done when</span>
+              <p>{task.doneWhen}</p>
+            </div>
+          )}
+          {lastAction && (
+            <div className="task-stack-details">
+              <span className="task-stack-details-head">Last action</span>
+              <p>
+                {lastAction.label} · {formatDateTime(lastAction.at, dateFormat)}
+              </p>
+            </div>
+          )}
+          <div className="task-stack-details">
+            <span className="task-stack-details-head">Activity</span>
+            <TaskActivity id={task.id} />
+          </div>
         </div>
       )}
       <footer className="task-stack-panel-foot">
@@ -481,17 +523,27 @@ export function TaskStackCard({
           </span>
         )}
         <span className="task-stack-actions">
-          {task.doneWhen && (
+          <button
+            type="button"
+            aria-expanded={details}
+            aria-controls={details ? `task-details-${task.id}` : undefined}
+            onClick={() => {
+              if (!details) captureAnalytics('task_action', { action: 'expand' });
+              setDetails(!details);
+            }}
+          >
+            {details ? 'Less' : 'Details'}
+          </button>
+          {browser && task.status === 'working' && (
             <button
               type="button"
-              aria-expanded={details}
-              aria-controls={details ? `task-details-${task.id}` : undefined}
+              aria-expanded={watching}
               onClick={() => {
-                if (!details) captureAnalytics('task_action', { action: 'expand' });
-                setDetails(!details);
+                if (!watching) captureAnalytics('task_action', { action: 'watch_browser' });
+                browser.toggle(task);
               }}
             >
-              {details ? 'Less' : 'Details'}
+              {watching ? 'Hide browser' : 'Watch browser'}
             </button>
           )}
           {handoff ? (
@@ -499,7 +551,7 @@ export function TaskStackCard({
               type="button"
               onClick={() => {
                 captureAnalytics('task_action', { action: 'open_browser' });
-                focusMessage(handoff);
+                focusMessage(handoff, task.botId ?? botId);
                 onClose();
               }}
             >
@@ -512,7 +564,7 @@ export function TaskStackCard({
                   type="button"
                   onClick={() => {
                     captureAnalytics('task_action', { action: 'show_in_chat' });
-                    focusMessage(jumpMessage);
+                    focusMessage(jumpMessage, task.botId ?? botId);
                     onClose();
                   }}
                 >
@@ -572,6 +624,7 @@ export function TaskChip({
   running: boolean;
   answerId?: string;
 }) {
+  const botId = useContext(ChatBot);
   const inStack =
     started(task) || task.status === 'needs_you' || task.status === 'failed' || running;
   const doneTarget = task.finishMessageId ?? answerId;
@@ -644,7 +697,7 @@ export function TaskChip({
           );
           return;
         }
-        if (doneTarget) focusMessage(doneTarget);
+        if (doneTarget) focusMessage(doneTarget, task.botId ?? botId);
       }}
     >
       {content}

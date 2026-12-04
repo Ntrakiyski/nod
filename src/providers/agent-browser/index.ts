@@ -62,7 +62,9 @@ interface BrowserState {
   accounts?: { value: string; origin: string; at: number }[];
   pageSize?: [number, number];
   privateDocument?: string;
-  sealedDocument?: string;
+  sealedDocuments: Set<string>;
+  sealedSeenAt?: number;
+  privacyRevision: number;
   checkoutAmounts?: { document: string; amounts: Map<string, number> };
   uploads: Set<string>;
   root?: string;
@@ -106,6 +108,7 @@ function pageOrigin(url?: string) {
 }
 
 const holdMs = 30 * 60_000;
+const sealedCheckMs = 1_000;
 const snapshotChars = 40_000;
 const actionChars = 10_000;
 
@@ -370,6 +373,8 @@ export function createAgentBrowserComputer(options: {
         queue: Promise.resolve(),
         injecting: false,
         secrets: new Set(),
+        sealedDocuments: new Set(),
+        privacyRevision: 0,
         refs: new Map(),
         refVersions: new Map(),
         uploads: new Set(),
@@ -1408,9 +1413,8 @@ export function createAgentBrowserComputer(options: {
             }
             const moved = Boolean(before && after && before !== after);
             if (failure && !(failure instanceof DaemonCommandError && moved)) throw failure;
-            if (moved && (state.saved.scripted || state.sealedDocument)) {
+            if (moved && state.saved.scripted) {
               delete state.saved.scripted;
-              delete state.sealedDocument;
               await saveState(state);
             }
           } finally {
@@ -1424,11 +1428,10 @@ export function createAgentBrowserComputer(options: {
           const devtools = await inspector(state);
           let read;
           try {
-            if (state.sealedDocument) {
+            if (state.sealedDocuments.size) {
               const current = await devtools.document().catch(() => undefined);
-              if (!current || current === state.sealedDocument)
+              if (!current || state.sealedDocuments.has(current))
                 throw new BrowserActionError('browser_script_paused');
-              delete state.sealedDocument;
             }
             if (state.secrets.size && (await devtools.holding()))
               throw new BrowserActionError('browser_script_paused');
@@ -1642,12 +1645,14 @@ export function createAgentBrowserComputer(options: {
         throw new Error('The browser session has expired. Open the URL again.');
     };
     state.injecting = true;
+    state.privacyRevision++;
     try {
       return await serialize(state, async () => {
         const devtools = await inspector(state, signal);
         try {
           const document = await checkout(state, devtools);
           state.privateDocument = document;
+          state.sealedDocuments.add(document);
           state.saved.sensitive = true;
           await saveState(state);
           assertOpen();
@@ -1710,7 +1715,6 @@ export function createAgentBrowserComputer(options: {
             }
           }
           state.privateDocument = undefined;
-          if (state.secrets.size) state.sealedDocument = document;
           return result;
         } finally {
           devtools.close();
@@ -2361,8 +2365,35 @@ export function createAgentBrowserComputer(options: {
     return { origin: typed.origin, username: account?.value ?? '', password: typed.value };
   }
 
-  async function* view(id: string, signal: AbortSignal): AsyncGenerator<BrowserViewFrame> {
-    const state = await liveBrowser(id, signal);
+  async function withholdSealedFrame(state: BrowserState, signal: AbortSignal) {
+    if (!state.sealedDocuments.size) return false;
+    if (state.sealedSeenAt !== undefined && Date.now() - state.sealedSeenAt < sealedCheckMs)
+      return true;
+    signal.throwIfAborted();
+    const sealed = [...state.sealedDocuments];
+    const devtools = await inspector(state, signal).catch(() => undefined);
+    if (!devtools) return true;
+    try {
+      const open = await devtools.documents();
+      for (const document of sealed) {
+        if (!open.has(document) && state.sealedDocuments.delete(document)) state.privacyRevision++;
+      }
+      if (state.sealedDocuments.size) state.sealedSeenAt = Date.now();
+    } finally {
+      devtools.close();
+    }
+    return true;
+  }
+
+  async function* view(
+    id: string,
+    signal: AbortSignal,
+    options?: { watch?: boolean },
+  ): AsyncGenerator<BrowserViewFrame> {
+    signal.throwIfAborted();
+    const watch = options?.watch === true;
+    const state = watch ? browsers.get(threadIdentity(id)) : await liveBrowser(id, signal);
+    if (watch && state?.started && (state.closing || !(await alive(state)))) return;
     if (!state?.started) throw new Error('Open a page in this task browser first.');
     const { port } = z
       .object({ port: z.number().int().min(1).max(65_535) })
@@ -2370,10 +2401,11 @@ export function createAgentBrowserComputer(options: {
         await requestDaemon(await daemonSocket(state, signal), { action: 'stream_status' }, signal),
       );
     const socket = new WebSocket(`ws://127.0.0.1:${port}/?pacing=ack&maxFps=30`);
-    let latest: z.infer<typeof streamFrame> | undefined;
+    let latest: { frame: z.infer<typeof streamFrame>; privacyRevision: number } | undefined;
     let origin: string | undefined;
     let checked = 0;
     let open = true;
+    let blank = false;
     let wake = () => {};
     const stop = () => {
       open = false;
@@ -2384,7 +2416,7 @@ export function createAgentBrowserComputer(options: {
         const message = JSON.parse(String(event.data));
         const frame = streamFrame.safeParse(message);
         if (!frame.success) return;
-        latest = frame.data;
+        latest = { frame: frame.data, privacyRevision: state.privacyRevision };
         wake();
       } catch {
         return;
@@ -2393,25 +2425,38 @@ export function createAgentBrowserComputer(options: {
     socket.addEventListener('close', stop);
     socket.addEventListener('error', stop);
     signal.addEventListener('abort', stop, { once: true });
+    if (signal.aborted) stop();
     try {
       while (open) {
-        const frame = latest;
+        const pending = latest;
         latest = undefined;
-        if (!frame) {
+        if (!pending) {
           await new Promise<void>((resolve) => (wake = resolve));
           continue;
         }
-        state.pageSize = [
-          frame.metadata.deviceWidth / frame.metadata.pageScaleFactor,
-          frame.metadata.deviceHeight / frame.metadata.pageScaleFactor,
-        ];
-        if (Date.now() - checked > 500) {
-          checked = Date.now();
-          origin = pageOrigin(await currentUrl(state, signal).catch(() => undefined));
+        const { frame, privacyRevision } = pending;
+        if (!watch) {
+          state.pageSize = [
+            frame.metadata.deviceWidth / frame.metadata.pageScaleFactor,
+            frame.metadata.deviceHeight / frame.metadata.pageScaleFactor,
+          ];
+          if (Date.now() - checked > 500) {
+            checked = Date.now();
+            origin = pageOrigin(await currentUrl(state, signal).catch(() => undefined));
+          }
         }
-        if (!open) break;
-        if (!state.injecting && !(await privateDocumentOpen(state, signal)))
+        const hidden =
+          state.injecting ||
+          (await privateDocumentOpen(state, signal)) ||
+          (watch && (await withholdSealedFrame(state, signal).catch(() => true)));
+        if (!open || (watch && (state.closed || state.closing))) break;
+        if (!hidden && (!watch || privacyRevision === state.privacyRevision)) {
+          blank = false;
           yield { image: Buffer.from(frame.data, 'base64'), ...(origin ? { origin } : {}) };
+        } else if (watch && !blank) {
+          blank = true;
+          yield { image: Buffer.alloc(0) };
+        }
         if (socket.readyState === WebSocket.OPEN)
           socket.send(JSON.stringify({ type: 'ack', seq: frame.seq }));
       }
@@ -2445,7 +2490,8 @@ export function createAgentBrowserComputer(options: {
       state.started = false;
       await saveState(state);
       state.secrets.clear();
-      delete state.sealedDocument;
+      state.sealedDocuments.clear();
+      delete state.sealedSeenAt;
       for (const directory of state.uploads) await rm(directory, { recursive: true, force: true });
       state.uploads.clear();
       if (browsers.get(id) === state) browsers.delete(id);

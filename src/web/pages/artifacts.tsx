@@ -5,7 +5,6 @@ import { ArtifactWorkspace } from '../components/artifact-drawer';
 import { DataThumbnail } from '../components/attachment-card';
 import type { ImagePreview } from '../components/attachment-images';
 import { FileText, Trash2 } from '../components/icons';
-import { PageTitle } from '../components/page-title';
 import {
   Button,
   Dialog,
@@ -200,9 +199,6 @@ export function Artifacts() {
     <ArtifactWorkspace files={files} className="artifacts-workspace">
       <div className="artifacts-scroll">
         <div className="content-page secondary-page artifacts-page">
-          <header className="page-heading secondary-heading">
-            <PageTitle path="/artifacts" />
-          </header>
           <SearchField
             className="artifacts-search"
             type="search"

@@ -8476,6 +8476,18 @@ test(
       result.accounts.map((account) => account.connectionId),
       [selected.connectionId],
     );
+    const endpoint = `/api/apps/${selected.connectionId}/managed-tools?query=profile`;
+    const discovered = await f.app.inject({ url: endpoint });
+    assert.equal(discovered.statusCode, 200);
+    assert.deepEqual(discovered.json(), [
+      { name: 'GMAIL_GET_PROFILE', description: '', operation: 'Read', inferred: true },
+    ]);
+    assert.deepEqual(f.sessions.at(-1), { gmail: [selected.accountId] });
+    assert.equal(f.executed.length, 0);
+    assert.equal(
+      (await f.app.inject({ url: `/api/apps/${randomUUID()}/managed-tools` })).statusCode,
+      404,
+    );
     const dynamic = randomUUID();
     await f.pool.query(
       `INSERT INTO app_connections(id,owner_id,slug,account_id,provider_id)
@@ -10365,10 +10377,18 @@ test(
     const unused = async () => {
       throw new Error('Renaming must not call the MCP server or its authorization service.');
     };
+    const token = 'synthetic-mcp-token';
     const transport = {
       ...createDiscoveredTransport(unused),
       listTools: t.mock.fn(async () => ({
-        tools: [{ name: 'list_records', inputSchema: { type: 'object' } }],
+        tools: [
+          {
+            name: 'list_records',
+            description: 'List records for ' + token,
+            annotations: { readOnlyHint: true },
+            inputSchema: { type: 'object' },
+          },
+        ],
       })),
     };
     const options = {
@@ -10386,7 +10406,6 @@ test(
       grantVault: await createAppGrantVault(pool, { ownerId: 'foreign-owner', keyStore }),
     });
     foreignConnections.registerRoutes(foreign);
-    const token = 'synthetic-mcp-token';
     const connect = async (server: typeof app, name: string, accountName: string) => {
       const created = await server.inject({
         method: 'POST',
@@ -10441,6 +10460,23 @@ test(
       ]);
     }
     assert.equal(transport.listTools.mock.callCount(), catalogCalls);
+    const toolsUrl = `/api/apps/mcp/${id}/${args.pathId}/tools`;
+    const toolList = await app.inject({ url: toolsUrl });
+    assert.equal(toolList.statusCode, 200);
+    assert.equal(toolList.headers['cache-control'], 'no-store');
+    assert.ok(!toolList.body.includes(token));
+    const [listed] = toolList.json();
+    assert.equal(listed.name, 'list_records');
+    assert.equal(listed.operation, 'Read');
+    assert.equal(listed.inferred, false);
+    assert.ok(!('inputSchema' in listed));
+    assert.equal((await foreign.inject({ url: toolsUrl })).statusCode, 404);
+    assert.equal(
+      (await app.inject({ url: `/api/apps/mcp/${id}/${randomUUID()}/tools` })).statusCode,
+      404,
+    );
+    assert.equal(transport.listTools.mock.callCount(), catalogCalls);
+
     assert.equal((await rename(app, service, { name: ' ' })).statusCode, 400);
     assert.equal(
       (await rename(app, service, { name: 'Valid', endpoint: 'https://example.test/mcp' }))
