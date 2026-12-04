@@ -106,7 +106,12 @@ function resources(
 
 const webExtension = fileURLToPath(import.meta.resolve('pi-web-access/dist/index.js'));
 const hiddenWebParameters = new Set(['workflow', 'proxy']);
-const webRequests = new AsyncLocalStorage<Dispatcher1Wrapper>();
+type WebRequestScope = {
+  dispatcher: Dispatcher1Wrapper;
+  exaHosts: Set<string>;
+  exaEnabled?: () => Promise<boolean>;
+};
+const webRequests = new AsyncLocalStorage<WebRequestScope>();
 let webConnections: Dispatcher1Wrapper | undefined;
 
 function publicWebRequests() {
@@ -123,9 +128,20 @@ function publicWebRequests() {
     }),
   );
   const send = globalThis.fetch;
-  globalThis.fetch = ((input, init) => {
-    const dispatcher = webRequests.getStore();
-    return send(input, dispatcher ? ({ ...init, dispatcher } as RequestInit) : init);
+  globalThis.fetch = (async (input, init) => {
+    const scope = webRequests.getStore();
+    if (!scope) return send(input, init);
+    const host = URL.parse(input instanceof Request ? input.url : String(input))?.hostname;
+    if (
+      host &&
+      scope.exaHosts.has(host.toLowerCase().replace(/\.$/, '')) &&
+      scope.exaEnabled &&
+      !(await scope.exaEnabled())
+    )
+      throw new Error(
+        'Exa web search is turned off in Settings > Internet. Use a connected search MCP.',
+      );
+    return send(input, { ...init, dispatcher: scope.dispatcher } as RequestInit);
   }) as typeof fetch;
   return webConnections;
 }
@@ -209,14 +225,15 @@ const webAccess = {
 function configureWebAccess(root: string) {
   process.env.PI_CODING_AGENT_DIR = root;
   const path = join(root, 'web-search.json');
-  let saved = {};
+  let saved: { exaBaseUrl?: unknown } = {};
   try {
-    saved = JSON.parse(readFileSync(path, 'utf8'));
+    saved = JSON.parse(readFileSync(path, 'utf8')) ?? {};
   } catch {
     saved = {};
   }
   mkdirSync(root, { recursive: true, mode: 0o700 });
   writeFileSync(path, JSON.stringify({ ...saved, ...webAccess }, null, 2) + '\n', { mode: 0o600 });
+  return typeof saved.exaBaseUrl === 'string' ? saved.exaBaseUrl : undefined;
 }
 
 type ModelUsage = { input?: number; output?: number; cost?: { total?: number } };
@@ -486,10 +503,17 @@ export function createPiAgent(options: {
   apiKey?: string;
   sessionRoot: string;
   configRoot?: string;
+  exaEnabled?: () => Promise<boolean>;
+  exaBaseUrl?: string;
   createSession?: typeof createAgentSession;
   traces?: ModelTraces;
 }): Agent {
-  configureWebAccess(options.configRoot ?? join(tmpdir(), 'nod-pi'));
+  const configuredExaUrl = configureWebAccess(options.configRoot ?? join(tmpdir(), 'nod-pi'));
+  const exaHosts = new Set(['api.exa.ai', 'mcp.exa.ai']);
+  for (const address of [configuredExaUrl, options.exaBaseUrl]) {
+    const host = address && URL.parse(address)?.hostname;
+    if (host) exaHosts.add(host.toLowerCase().replace(/\.$/, ''));
+  }
   const active = new Map<
     Awaited<ReturnType<typeof createAgentSession>>['session'],
     () => Promise<void>
@@ -1040,7 +1064,11 @@ export function createPiAgent(options: {
       await extensionLoader.reload();
       const extensions = extensionLoader.getExtensions();
       if (extensions.errors.length) throw new Error('The Pi extensions could not be loaded.');
-      const connections = publicWebRequests();
+      const webScope = {
+        dispatcher: publicWebRequests(),
+        exaHosts,
+        exaEnabled: options.exaEnabled,
+      };
       for (const extension of extensions.extensions) {
         const web = extension.path === webExtension;
         for (const [name, registered] of extension.tools) {
@@ -1082,7 +1110,7 @@ export function createPiAgent(options: {
                         workspaceOutputs(
                           () =>
                             web
-                              ? webRequests.run(connections, () =>
+                              ? webRequests.run(webScope, () =>
                                   registered.definition.execute(
                                     id,
                                     args,

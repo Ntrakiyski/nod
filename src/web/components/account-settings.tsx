@@ -14,6 +14,7 @@ import { DataSharing } from './data-sharing';
 import { LocalFilesSettings } from './local-files-settings';
 import { ComputerUseSettings } from './computer-use-settings';
 import { ModelSettings } from './models';
+import { InternetSettings } from './internet-settings';
 import { VoiceSettings } from './voice-settings';
 import { Memory, type MemoryNavigationState } from '../pages/memory';
 import { GeneralPreferences, QuietHours } from './settings-preferences';
@@ -430,6 +431,12 @@ export function AccountSettings({
                       Models
                     </h2>
                     <ModelSettings />
+                  </section>
+                  <section className="settings-category" aria-labelledby={`${id}-internet`}>
+                    <h2 id={`${id}-internet`} tabIndex={-1}>
+                      Internet
+                    </h2>
+                    <InternetSettings />
                   </section>
                   <section className="settings-category" aria-labelledby={`${id}-voice`}>
                     <h2 id={`${id}-voice`} tabIndex={-1}>

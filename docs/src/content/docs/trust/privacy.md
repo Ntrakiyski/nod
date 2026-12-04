@@ -140,6 +140,8 @@ For the other controls, see [How Nod protects app connections](/connect/apps/#ho
 
 Nod runs built-in web search through its Pi web extension in the Nod server, outside the workspace. With the default search configuration, it uses Exa. A selected ChatGPT plan can use OpenAI search instead. A server operator can configure another supported search provider.
 
+Use **Settings → Internet → Exa web search** to turn Exa on or off for Nod’s built-in web tools. The setting applies to Nod and its bots. Connected MCP tools and direct page fetching remain available.
+
 The search provider receives the query and search options. Without an Exa key, the extension uses Exa's public MCP service. With an Exa key, it uses the Exa API. Fetching a result page also contacts that website. These web requests do not pass through Nod's managed app connection service or Composio.
 
 Search data can be kept in several places:

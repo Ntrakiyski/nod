@@ -2466,6 +2466,12 @@ test('Pi sessions use native tools on the sandbox workspace plus Nod tools', asy
   const settings = join(tmpdir(), 'nod-pi', 'web-search.json');
   const previous = await readFile(settings, 'utf8').catch(() => undefined);
   let agent: ReturnType<typeof createPiAgent> | undefined;
+  let exaEnabled = true;
+  const exaBaseUrl = 'https://exa-toggle.test';
+  const priorKey = process.env.EXA_API_KEY;
+  const priorUrl = process.env.EXA_BASE_URL;
+  process.env.EXA_API_KEY = 'synthetic-exa-key';
+  process.env.EXA_BASE_URL = exaBaseUrl;
   try {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = (server.address() as { port: number }).port;
@@ -2481,6 +2487,8 @@ test('Pi sessions use native tools on the sandbox workspace plus Nod tools', asy
       provider: 'openai',
       apiKey: 'fixture-key',
       sessionRoot: directory,
+      exaBaseUrl,
+      exaEnabled: async () => exaEnabled,
       createSession: async (options) => {
         captured = options;
         return createAgentSession(options);
@@ -2580,6 +2588,20 @@ test('Pi sessions use native tools on the sandbox workspace plus Nod tools', asy
           undefined,
           undefined as never,
         );
+      exaEnabled = false;
+      const exaSearch = () =>
+        webSearch.definition.execute(
+          'call',
+          { query: 'synthetic query', provider: 'exa' },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+      assert.match(JSON.stringify(await exaSearch()), /Exa web search is turned off/);
+      assert.ok(!connected.includes('exa-toggle.test'));
+      exaEnabled = true;
+      await exaSearch();
+      assert.ok(connected.includes('exa-toggle.test'));
     } finally {
       dns.promises.lookup = validate;
       dns.lookup = connect;
@@ -2589,6 +2611,10 @@ test('Pi sessions use native tools on the sandbox workspace plus Nod tools', asy
     assert.ok(connected.includes('rebind.test'));
     await session.dispose();
   } finally {
+    if (priorKey === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = priorKey;
+    if (priorUrl === undefined) delete process.env.EXA_BASE_URL;
+    else process.env.EXA_BASE_URL = priorUrl;
     await agent?.dispose();
     await new Promise((resolve) => server.close(resolve));
     if (previous === undefined) await rm(settings, { force: true });

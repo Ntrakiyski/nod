@@ -73,6 +73,7 @@ export function registerLocalAccess(
     '/channels',
     '/settings',
     '/settings/models',
+    '/settings/internet',
     '/settings/apps',
     '/settings/memory',
     '/browser',
