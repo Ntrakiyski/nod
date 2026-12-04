@@ -18,6 +18,7 @@ import {
 import type { ConnectedCli, ConnectedCliResult } from '../ports/computer.ts';
 import type { ConnectedMcpServer } from '../ports/agent.ts';
 import type { Connection } from '../shared/contracts.ts';
+import { summarizeTool } from './tool-summary.ts';
 import { transaction } from './transaction.ts';
 import { logFailure } from './failure-log.ts';
 import type { createAppGrantVault } from './vault-app-grants.ts';
@@ -1740,6 +1741,23 @@ export async function createDiscoveredConnections(
     return rows.rows.flatMap((row) => row.paths.map(connection));
   }
   function registerRoutes(app: FastifyInstance) {
+    app.get<{ Params: { connectionId: string; pathId: string } }>(
+      '/api/apps/mcp/:connectionId/:pathId/tools',
+      async (request, reply) => {
+        const pathId = z.uuid().parse(request.params.pathId);
+        const row = await account(request.params.connectionId);
+        const path = row.paths.find(
+          (entry): entry is Extract<AccessPath, { kind: 'mcp' }> =>
+            entry.id === pathId && entry.kind === 'mcp',
+        );
+        if (!path) throw error('This MCP access path is unavailable.', 404);
+        if (row.reconnect_required)
+          throw error('Reconnect this account before viewing its tools.', 409);
+        const { tools } = await catalog(row, path, AbortSignal.timeout(20_000));
+        await assertBinding(row);
+        return reply.header('Cache-Control', 'no-store').send(tools.map(summarizeTool));
+      },
+    );
     app.patch<{ Params: { service: string } }>('/api/apps/mcp/:service', async (request) => {
       const { service } = request.params;
       if (!manualMcpService.test(service) || apps.has(service))

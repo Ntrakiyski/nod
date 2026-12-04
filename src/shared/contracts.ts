@@ -204,8 +204,16 @@ export interface VaultImportResult {
   authenticatorKeys: number;
 }
 
+export interface McpToolSummary {
+  name: string;
+  description: string;
+  operation: 'Create' | 'Read' | 'Update' | 'Delete' | 'Unknown';
+  inferred: boolean;
+}
+
 export interface Connection {
   canReconnect?: boolean;
+  managedTools?: boolean;
   canRename?: boolean;
   reconnectRequired?: boolean;
   disconnectPending?: boolean;

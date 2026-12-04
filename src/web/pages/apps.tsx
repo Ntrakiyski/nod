@@ -11,6 +11,7 @@ import { IntegrationCard } from '../components/integration-card';
 import { SearchPicker } from '../components/search-picker';
 import { Tabs } from '../components/tabs';
 import { Tooltip } from '../components/tooltip';
+import { McpToolsDialog, connectedToolPaths } from '../components/mcp-tools-dialog';
 import { AppAccountManager } from '../components/app-account-manager';
 import { api, ApiError, errorMessage } from '../lib/api';
 import { connectionUrl, readSetup } from '../lib/connection-url';
@@ -134,6 +135,8 @@ export function Apps({
     manualMcpOrigin.current = trigger;
     setManualMcp(true);
   }
+  const [toolsService, setToolsService] = useState<string>();
+  const toolsTrigger = useRef<HTMLButtonElement>(null);
   const [manageService, setManageService] = useState<string | null>(null);
   const [pointerRestoredService, setPointerRestoredService] = useState<string | null>(null);
   const [discoveryId, setDiscoveryId] = useState(() =>
@@ -159,6 +162,7 @@ export function Apps({
     description: group.service.description ?? '',
     category: (group.service.categories ?? []).join(' '),
   }));
+  const toolGroup = groups.find((group) => group.key === toolsService);
   const managed = groups.find((group) => group.key === manageService);
   const categories = [
     ...new Set(groups.flatMap(({ service }) => (service.categories ?? []).map(categoryKey))),
@@ -533,6 +537,7 @@ export function Apps({
     return (
       <div className={catalogCards ? 'app-grid app-catalog-grid' : 'app-grid'}>
         {items.map(({ key, service, accounts }) => {
+          const hasTools = connectedToolPaths(accounts).length > 0;
           const usableNotion =
             service.slug === 'notion' &&
             accounts.some((account) => account.slug === 'notion' && !connectionIssue(account));
@@ -544,7 +549,21 @@ export function Apps({
             <IntegrationCard
               key={key}
               id={`app-${key}`}
-              className="app-card"
+              className={hasTools ? 'app-card app-card-with-tools' : 'app-card'}
+              opener={
+                hasTools && (
+                  <button
+                    type="button"
+                    className="app-tools-trigger"
+                    aria-label={`View ${service.name} tools`}
+                    aria-haspopup="dialog"
+                    onClick={(event) => {
+                      toolsTrigger.current = event.currentTarget;
+                      setToolsService(key);
+                    }}
+                  />
+                )
+              }
               name={service.name}
               logo={<ServiceLogo {...service} />}
               description={service.description}
@@ -907,6 +926,17 @@ export function Apps({
           if (!managed?.accounts.length) restoreAppFocus();
         }}
       />
+      {toolGroup && (
+        <McpToolsDialog
+          key={toolGroup.key}
+          name={toolGroup.name}
+          accounts={toolGroup.accounts}
+          onClose={() => setToolsService(undefined)}
+          onRestoreFocus={() =>
+            (toolsTrigger.current?.isConnected ? toolsTrigger.current : appSearch.current)?.focus()
+          }
+        />
+      )}
       <AppAccountManager
         group={managed}
         suspended={Boolean(signIn) || Boolean(discoveryId)}
