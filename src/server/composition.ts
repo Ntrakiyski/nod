@@ -1587,10 +1587,14 @@ async function initializeApplication(
   let vault!: Awaited<ReturnType<typeof createVault>>;
   let vaultAccess!: Awaited<ReturnType<typeof createVaultAccess>>;
   let payments!: Awaited<ReturnType<typeof createPayments>>;
+  let applySection:
+    | ((botId: string, section: 'policies' | 'decisions', text: string) => Promise<boolean>)
+    | undefined;
   const botSetup = createBotSetup({
     pool,
     ownerId,
     refresh,
+    applySection: (botId, section, text) => applySection!(botId, section, text),
     generate: (turnId, instructions, input, responseSchema, signal) =>
       onboardingCurator.configured
         ? ledger.withTurn(turnId, () =>
@@ -1669,6 +1673,12 @@ async function initializeApplication(
           )
         : Promise.resolve(undefined),
   });
+  applySection = async (botId, surface, text) => {
+    const proposal = await settingsProposals.generate({ surface, text, botId });
+    if (!proposal.canSave) return false;
+    await settingsProposals.save({ id: proposal.id, proposal });
+    return true;
+  };
   const previews = adapters.linkPreviews;
   const icon = previews ? cachedIcons((origin) => previews.icon(origin)) : undefined;
   const computerUse = createComputerUse(pool, ownerId, {

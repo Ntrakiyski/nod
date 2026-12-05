@@ -74,7 +74,9 @@
   background: var(--hover);
 }
 .setup-chip-on {
-  border-color: var(--foreground);
+  border-color: var(--success);
+  background: var(--success-soft);
+  color: var(--success);
 }
 .setup-chip-quiet {
   border-color: transparent;

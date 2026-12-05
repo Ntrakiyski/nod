@@ -4791,6 +4791,7 @@ describe('decision settings', { skip: !process.env.TEST_DATABASE_URL }, () => {
       CREATE TABLE discovered_connections(id uuid PRIMARY KEY,owner_id text,paths jsonb);
       CREATE TABLE threads(id uuid PRIMARY KEY,owner_id text,archived_at timestamptz);
       CREATE UNIQUE INDEX threads_active ON threads(owner_id) WHERE archived_at IS NULL;
+      CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,bot_id uuid,thread_id uuid,status text DEFAULT 'running',fence_token bigint DEFAULT 0,lease_expires_at timestamptz);
       CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text,role text,text text,thread_id uuid,turn_id uuid,bot_id uuid,created_at timestamptz DEFAULT now(),hidden_at timestamptz);
       CREATE TABLE decision_settings(owner_id text PRIMARY KEY,revision integer DEFAULT 0,settings jsonb DEFAULT '{"trust":null,"read_only":null,"approval_reply":null,"access":null}',bot_overrides jsonb DEFAULT '{}');
     `);
@@ -5166,6 +5167,59 @@ describe('decision settings', { skip: !process.env.TEST_DATABASE_URL }, () => {
         404,
       );
     }
+    const chatOwner = 'local-development';
+    const chatBot = randomUUID();
+    const existingThread = (
+      await database.query('SELECT id FROM threads WHERE owner_id=$1', [chatOwner])
+    ).rows[0]?.id as string | undefined;
+    const chatThread = existingThread ?? randomUUID();
+    const chatTurn = randomUUID();
+    const chatMessage = randomUUID();
+    if (!existingThread)
+      await database.query('INSERT INTO threads(id,owner_id) VALUES($1,$2)', [
+        chatThread,
+        chatOwner,
+      ]);
+    await database.query(
+      "INSERT INTO bots(id,owner_id,model,setup_status,setup_answers) VALUES($1,$2,$3,'pending',$4)",
+      [
+        chatBot,
+        chatOwner,
+        JSON.stringify(model),
+        JSON.stringify({ draft: { objective: 'Keep my inbox tidy' } }),
+      ],
+    );
+    await database.query('INSERT INTO turns(id,owner_id,bot_id,thread_id) VALUES($1,$2,$3,$4)', [
+      chatTurn,
+      chatOwner,
+      chatBot,
+      chatThread,
+    ]);
+    await database.query(
+      "INSERT INTO messages(id,owner_id,thread_id,role,text,bot_id) VALUES($1,$2,$3,'user','owning my email',$4)",
+      [chatMessage, chatOwner, chatThread, chatBot],
+    );
+    const chat = createBotSetup({
+      pool: database,
+      ownerId: chatOwner,
+      generate: async () => ({
+        reply: 'Does that look right?',
+        draft: { objective: 'Keep my inbox tidy' },
+      }),
+    });
+    const signal = new AbortController().signal;
+    const objectiveOf = async () =>
+      (await database.query('SELECT objective FROM bots WHERE id=$1', [chatBot])).rows[0].objective;
+    assert.match(await chat.converse({ turnId: chatTurn, signal }), /look right/);
+    assert.equal(await objectiveOf(), '');
+    await database.query("UPDATE messages SET role='assistant' WHERE id=$1", [chatMessage]);
+    await chat.converse({ turnId: chatTurn, signal });
+    assert.equal(await objectiveOf(), '');
+    await database.query("UPDATE messages SET role='user',text='Looks right' WHERE id=$1", [
+      chatMessage,
+    ]);
+    await chat.converse({ turnId: chatTurn, signal });
+    assert.equal(await objectiveOf(), 'Keep my inbox tidy');
   });
 
   test('owner references, revisions and per-purpose routing survive reload without model requests', async (t) => {

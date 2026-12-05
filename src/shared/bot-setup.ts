@@ -31,7 +31,14 @@ export interface BotSetupDraft {
   followUps?: Array<{ question: string; choices: string[] }>;
 }
 
-export const botSetupSteps = ['About you', 'Apps', 'Rules', 'Asking first', 'Finish'] as const;
+export const botSetupSteps = [
+  'Goal',
+  'How I’ll work',
+  'Apps',
+  'Rules',
+  'Asking first',
+  'Finish',
+] as const;
 
 export const botSetupOpening = (name: string) =>
   `Hi, I’m ${name}. Tell me in 1–2 sentences what you’d like me to do for you.`;

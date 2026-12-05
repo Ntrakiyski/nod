@@ -148,7 +148,12 @@ export function BotChat({
             }
             after={
               pending ? (
-                <BotSetupCards bot={bot} setup={setup} ask={ask} />
+                <BotSetupCards
+                  bot={bot}
+                  setup={setup}
+                  ask={ask}
+                  thinking={bot.status === 'working'}
+                />
               ) : (
                 <ScheduleOffer bot={bot} ask={ask} />
               )
