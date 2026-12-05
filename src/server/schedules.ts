@@ -1498,6 +1498,19 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       if (!previous.enabled && input.enabled === false && Object.keys(input).length === 1)
         return previous;
       const next = updateValue(previous, input);
+      if (
+        next.enabled &&
+        previous.botId &&
+        !(
+          await client.query(
+            'SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL FOR SHARE',
+            [previous.botId, ownerId],
+          )
+        ).rowCount
+      )
+        throw Object.assign(new Error('Restore this schedule’s bot before turning it on.'), {
+          statusCode: 409,
+        });
       await validateWatch(input.watch, client);
       if (provenance) await sourceProvenance(client, provenance);
       assertChange(provenance, next);

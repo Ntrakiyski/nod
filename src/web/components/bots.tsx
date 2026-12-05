@@ -23,6 +23,7 @@ import { api, errorMessage } from '../lib/api';
 import { botActivity, botLine, botPath, type Bot } from '../lib/bots';
 import { Ellipsis, FileArchive, Plus, RotateCw, Settings, X } from './icons';
 import { ActionMenu, ActionMenuItem } from './action-menu';
+import { ArchivedBots, BotLifecycleDialogs, askBotLifecycle } from './bot-lifecycle';
 import { NodModelName, BotModel } from './model-choices';
 import { NodAvatar, BotAvatar, Creature } from './bot-avatar';
 import { LiveLine } from './live-line';
@@ -97,11 +98,6 @@ export function newBot() {
   window.dispatchEvent(new Event('nod:new-bot'));
 }
 
-async function removeBot(id: string) {
-  await api(`/api/bots/${id}`, { method: 'DELETE' });
-  botsChanged();
-}
-
 function RowMarker({ bot, unread }: { bot: Bot; unread: boolean }) {
   if (bot.status === 'needs_you')
     return <span className="bot-dot bot-dot-needs" aria-label="Needs you" />;
@@ -116,13 +112,11 @@ function ContextMenu({
   point,
   onClose,
   onOpen,
-  onRemoved,
 }: {
   bot: Bot;
   point: { x: number; y: number };
   onClose(): void;
   onOpen(): void;
-  onRemoved(): void;
 }) {
   const menu = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState(point);
@@ -176,18 +170,23 @@ function ContextMenu({
       <button
         type="button"
         role="menuitem"
+        onClick={() => {
+          onClose();
+          askBotLifecycle({ id: bot.id, name: bot.name, action: 'archive' });
+        }}
+      >
+        Archive bot
+      </button>
+      <button
+        type="button"
+        role="menuitem"
         className="danger"
         onClick={() => {
           onClose();
-          void removeBot(bot.id)
-            .then(() => {
-              toast(`Removed ${bot.name}`);
-              onRemoved();
-            })
-            .catch((cause) => toast(errorMessage(cause)));
+          askBotLifecycle({ id: bot.id, name: bot.name, action: 'delete' });
         }}
       >
-        Remove {bot.name}
+        Delete bot
       </button>
     </div>,
     document.body,
@@ -377,6 +376,7 @@ export function BotNav({
           })}
         </ul>
       )}
+      <ArchivedBots />
       <div className="bot-foot">
         {sidebarItems
           .filter((item) => item.path !== '/')
@@ -408,11 +408,13 @@ export function BotNav({
           point={menu.point}
           onClose={() => setMenu(undefined)}
           onOpen={() => onNavigate(botPath(menu.bot.id))}
-          onRemoved={() => {
-            if (menu.bot.id === activeId) onNavigate('/');
-          }}
         />
       )}
+      <BotLifecycleDialogs
+        onGone={(id) => {
+          if (id === activeId) onNavigate('/');
+        }}
+      />
     </nav>
   );
 }
@@ -1049,6 +1051,20 @@ export function BotPanel({
                   </span>
                 </div>
               </div>
+            </div>
+            <div className="panel-lifecycle">
+              <Button
+                variant="outline"
+                onClick={() => askBotLifecycle({ id: bot.id, name: bot.name, action: 'archive' })}
+              >
+                Archive bot
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={() => askBotLifecycle({ id: bot.id, name: bot.name, action: 'delete' })}
+              >
+                Delete bot
+              </Button>
             </div>
           </>
         ) : (

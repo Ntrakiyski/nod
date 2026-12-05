@@ -6936,6 +6936,258 @@ test(
       );
 
       await t.test(
+        'archiving a bot blocks its work and keeps its data, restore returns it, and delete removes everything it owned',
+        async () => {
+          await waitFor(settledThread);
+          const runTurn = dependencies.runTurn;
+          dependencies.runTurn = async (context) => {
+            await context.reply(`Synthetic reply to ${context.prompt}`);
+            return { status: 'succeeded' };
+          };
+          const { createBots } = await import('../src/server/bots.ts');
+          const { createBotToolAccess } = await import('../src/server/bot-tool-access.ts');
+          const policies = await createPolicies({ pool: db.pool, ownerId });
+          await db.pool.query(
+            `CREATE TABLE IF NOT EXISTS decision_settings(owner_id text PRIMARY KEY,revision integer NOT NULL DEFAULT 0,settings jsonb NOT NULL DEFAULT '{}');
+             ALTER TABLE decision_settings ADD COLUMN IF NOT EXISTS bot_overrides jsonb NOT NULL DEFAULT '{}'`,
+          );
+          const cleared: string[] = [];
+          const forgotten: string[] = [];
+          const retired: string[] = [];
+          const lifecycle = createBots({
+            pool: db.pool,
+            ownerId,
+            nodModel: () => null,
+            clearBrowser: async (id) => void cleared.push(id),
+            removeSchedule: (id) => personal.removeSchedule(id),
+            removeMemory: async (id) => void forgotten.push(id),
+            retireWorkspace: async (bot) => void retired.push(bot.id),
+          });
+          const settings = Fastify();
+          lifecycle.registerRoutes(settings);
+          const [bot, other] = [randomUUID(), randomUUID()];
+          const created: string[] = [];
+          try {
+            for (const [id, name, uid] of [
+              [bot, 'Lifecycle bot', 100500],
+              [other, 'Other bot', 100501],
+            ] as const)
+              await db.pool.query(
+                `INSERT INTO bots(id,owner_id,name,job,avatar,model,uid,setup_status,tool_access) VALUES($1,$2,$3,'Synthetic job','🧾','{"connectionId":"00000000-0000-4000-8000-000000000000","modelId":"synthetic","effort":"medium"}',$4,'complete','{"mode":"all"}')`,
+                [id, ownerId, name, uid],
+              );
+            const chat = await thread.submitUserMessage('Synthetic lifecycle request', [], {
+              botId: bot,
+            });
+            const kept = await thread.submitUserMessage('Synthetic other request', [], {
+              botId: other,
+            });
+            created.push(chat.turnId, kept.turnId);
+            await waitFor(settled(chat.turnId));
+            await waitFor(settled(kept.turnId));
+            const task = randomUUID();
+            await db.pool.query(
+              `INSERT INTO tasks(id,owner_id,turn_id,title,done_when,now_text,session_id,bot_id,next_check)
+               VALUES($1,$2,$3,'Synthetic bot task','Done','Working',$4,$4,now()-interval '1 minute')`,
+              [task, ownerId, chat.turnId, bot],
+            );
+            const [running, paused] = [randomUUID(), randomUUID()];
+            await db.pool.query(
+              `INSERT INTO schedules(id,owner_id,title,prompt,cron,time_zone,enabled,bot_id)
+               VALUES($1,$3,'Synthetic running','Check',$4,'UTC',true,$5),($2,$3,'Synthetic paused','Check',$4,'UTC',false,$5)`,
+              [running, paused, ownerId, '0 9 * * *', bot],
+            );
+            await db.pool.query(
+              `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args) VALUES($1,$2,$3,$4,'NOD_synthetic','{}')`,
+              [randomUUID(), ownerId, threadId, chat.turnId],
+            );
+            const rule = (id: string, botId?: string) => ({
+              id,
+              enabled: true,
+              name: 'Synthetic rule',
+              effect: 'deny' as const,
+              match: { action: 'FIXTURE_SEND' },
+              ...(botId ? { botId } : {}),
+            });
+            const global = randomUUID();
+            await db.pool.query(
+              `INSERT INTO policy_settings(owner_id,rules) VALUES($1,$2::jsonb)
+               ON CONFLICT (owner_id) DO UPDATE SET rules=EXCLUDED.rules`,
+              [
+                ownerId,
+                JSON.stringify([rule(global), rule(randomUUID(), bot), rule(randomUUID(), other)]),
+              ],
+            );
+            await db.pool.query(
+              `INSERT INTO decision_settings(owner_id,bot_overrides) VALUES($1,$2::jsonb)
+               ON CONFLICT (owner_id) DO UPDATE SET bot_overrides=EXCLUDED.bot_overrides`,
+              [ownerId, JSON.stringify({ [bot]: {}, [other]: {} })],
+            );
+
+            const archived = await settings.inject({
+              method: 'POST',
+              url: `/api/bots/${bot}/archive`,
+            });
+            assert.equal(archived.statusCode, 200, archived.body);
+            assert.deepEqual(
+              (await lifecycle.list()).map(({ id }) => id).filter((id) => id === bot),
+              [],
+            );
+            assert.deepEqual(
+              (await lifecycle.archived()).flatMap(({ id, pausedSchedules }) =>
+                id === bot ? [pausedSchedules] : [],
+              ),
+              [1],
+            );
+            await assert.rejects(
+              thread.submitUserMessage('Synthetic archived request', [], { botId: bot }),
+              /removed/,
+            );
+            await assert.rejects(
+              thread.enqueueTurn('Synthetic archived schedule', {
+                source: 'schedule',
+                background: true,
+                botId: bot,
+              }),
+              /unavailable/,
+            );
+            await assert.rejects(
+              createBotToolAccess(db.pool, ownerId).policy(chat.turnId),
+              /unavailable/,
+            );
+            const enabled = await request('PATCH', `/api/schedules/${running}`, {
+              enabled: true,
+            });
+            assert.equal(enabled.statusCode, 409, enabled.body);
+            await tasks.wakeDue();
+            assert.equal(
+              (
+                await db.pool.query(
+                  "SELECT count(*)::int AS n FROM turns WHERE bot_id=$1 AND status IN ('queued','running')",
+                  [bot],
+                )
+              ).rows[0].n,
+              0,
+            );
+            assert.deepEqual(
+              (
+                await db.pool.query(
+                  'SELECT (SELECT count(*)::int FROM messages WHERE bot_id=$1) AS messages,(SELECT count(*)::int FROM schedules WHERE bot_id=$1 AND enabled) AS enabled,(SELECT count(*)::int FROM schedules WHERE bot_id=$1) AS schedules,(SELECT count(*)::int FROM tasks WHERE id=$2) AS tasks',
+                  [bot, task],
+                )
+              ).rows[0],
+              { messages: 2, enabled: 0, schedules: 2, tasks: 1 },
+            );
+            assert.deepEqual([retired, forgotten], [[], []]);
+
+            const restored = await settings.inject({
+              method: 'POST',
+              url: `/api/bots/${bot}/restore`,
+            });
+            assert.equal(restored.statusCode, 200, restored.body);
+            assert.equal(restored.json().pausedSchedules, 1);
+            assert.equal(restored.json().bot.setup.status, 'complete');
+            assert.ok(!(await lifecycle.archived()).some(({ id }) => id === bot));
+            const again = await thread.submitUserMessage('Synthetic restored request', [], {
+              botId: bot,
+            });
+            created.push(again.turnId);
+            await waitFor(settled(again.turnId));
+            assert.equal(await turnStatus(again.turnId), 'succeeded');
+
+            const mismatch = await settings.inject({
+              method: 'DELETE',
+              url: `/api/bots/${bot}`,
+              payload: { confirmName: 'Other bot' },
+            });
+            assert.equal(mismatch.statusCode, 400);
+            assert.equal(
+              (await db.pool.query('SELECT 1 FROM bots WHERE id=$1', [bot])).rowCount,
+              1,
+            );
+            const turns = (
+              await db.pool.query<{ id: string }>(
+                'SELECT id FROM turns WHERE bot_id=$1 OR session_id=$1',
+                [bot],
+              )
+            ).rows.map(({ id }) => id);
+            const messages = (
+              await db.pool.query<{ id: string }>('SELECT id FROM messages WHERE bot_id=$1', [bot])
+            ).rows.map(({ id }) => id);
+            const deleted = await settings.inject({
+              method: 'DELETE',
+              url: `/api/bots/${bot}`,
+              payload: { confirmName: ' lifecycle BOT ' },
+            });
+            assert.equal(deleted.statusCode, 200, deleted.body);
+            assert.equal(deleted.json().complete, true);
+            const references = (
+              await db.pool.query<{ table_name: string; column_name: string }>(
+                `SELECT table_name,column_name FROM information_schema.columns
+                 WHERE table_schema=current_schema() AND data_type='uuid'
+                   AND (column_name IN ('bot_id','session_id','task_id','schedule_id') OR column_name LIKE '%turn_id' OR column_name LIKE '%message_id')`,
+              )
+            ).rows;
+            assert.ok(references.length > 10);
+            for (const { table_name, column_name } of references) {
+              const left = await db.pool.query(
+                `SELECT 1 FROM "${table_name}" WHERE "${column_name}"=ANY($1::uuid[]) LIMIT 1`,
+                [[bot, task, running, paused, ...turns, ...messages]],
+              );
+              assert.equal(left.rowCount, 0, `${table_name}.${column_name}`);
+            }
+            assert.equal(
+              (await db.pool.query('SELECT 1 FROM bots WHERE id=$1', [bot])).rowCount,
+              0,
+            );
+            assert.deepEqual(
+              (await policies.read()).rules.map((saved) => saved.botId ?? null),
+              [null, other],
+            );
+            assert.deepEqual(
+              Object.keys(
+                (
+                  await db.pool.query(
+                    'SELECT bot_overrides FROM decision_settings WHERE owner_id=$1',
+                    [ownerId],
+                  )
+                ).rows[0].bot_overrides,
+              ),
+              [other],
+            );
+            assert.equal(await turnStatus(kept.turnId), 'succeeded');
+            assert.equal(
+              (
+                await db.pool.query('SELECT count(*)::int AS n FROM messages WHERE bot_id=$1', [
+                  other,
+                ])
+              ).rows[0].n,
+              2,
+            );
+            assert.deepEqual([retired, forgotten], [[bot], [bot]]);
+            assert.ok(cleared.includes(bot));
+            const repeated = await settings.inject({
+              method: 'DELETE',
+              url: `/api/bots/${bot}`,
+              payload: { confirmName: 'Lifecycle bot' },
+            });
+            assert.equal(repeated.statusCode, 200, repeated.body);
+            assert.deepEqual([retired, forgotten], [[bot], [bot]]);
+          } finally {
+            dependencies.runTurn = runTurn;
+            await settings.close();
+            await db.pool.query(
+              "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=ANY($1::uuid[]) AND status IN ('queued','running','waiting')",
+              [created],
+            );
+            await db.pool.query('UPDATE bots SET archived_at=now() WHERE id=ANY($1::uuid[])', [
+              [bot, other],
+            ]);
+          }
+        },
+      );
+
+      await t.test(
         'answer choices bind owned pending questions across sessions and reject stale or altered submissions',
         async (t) => {
           await waitFor(settledThread);

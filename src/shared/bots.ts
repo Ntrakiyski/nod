@@ -70,6 +70,15 @@ export interface Bot {
   latestReply: { id: string; at: string } | null;
 }
 
+export interface ArchivedBot {
+  id: string;
+  name: string;
+  job: string;
+  avatar: BotAvatar;
+  archivedAt: string;
+  pausedSchedules: number;
+}
+
 export function botName(value: string) {
   const name = value.replace(/\s+/gu, ' ').trim();
   return name && name.length <= botNameLimit ? name : null;
