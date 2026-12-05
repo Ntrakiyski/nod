@@ -6,10 +6,8 @@ import type { SettingsProposal } from '../../shared/settings-proposals';
 import { usePageData } from '../hooks/use-page-data';
 import { api, errorMessage } from '../lib/api';
 import { navigate } from '../lib/navigation';
-import { BotAvatar } from './bot-avatar';
 import { ServiceLogo } from './service-logo';
 import { Button, Notice } from './ui';
-import { usePanel } from './bots';
 
 type Grant = Extract<BotToolAccess, { mode: 'selected' }>['grants'][number];
 type Ask = (text: string) => void;
@@ -86,14 +84,11 @@ export function BotSetupCards({
   bot,
   setup,
   ask,
-  lastAssistant,
 }: {
   bot: Bot;
   setup: ReturnType<typeof useBotSetup>;
   ask: Ask;
-  lastAssistant?: string;
 }) {
-  const panel = usePanel();
   const { data, error, busy } = setup;
   if (!data) return error ? <Notice>{error}</Notice> : null;
   const step = Math.min(data.step, botSetupSteps.length);

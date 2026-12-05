@@ -16,6 +16,7 @@ import {
   botToolAccessSchema,
 } from '../shared/bots.ts';
 import type { ModelSelection } from '../shared/models.ts';
+import { botSetupOpening } from '../shared/bot-setup.ts';
 import { modelSelectionInput } from './models.ts';
 import { activeThreadSql } from './history.ts';
 import { cancellationTransaction } from './db.ts';
@@ -432,6 +433,11 @@ export function createBots(options: {
         avatar,
         JSON.stringify(model),
       ],
+    );
+    const thread = await lockThread(client, ownerId);
+    await client.query(
+      "INSERT INTO messages(id,owner_id,thread_id,role,text,bot_id) VALUES($1,$2,$3,'assistant',$4,$5)",
+      [randomUUID(), ownerId, thread.id, botSetupOpening(name), id],
     );
     return id;
   }

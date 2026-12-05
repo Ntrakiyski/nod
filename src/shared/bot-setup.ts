@@ -33,6 +33,9 @@ export interface BotSetupDraft {
 
 export const botSetupSteps = ['About you', 'Apps', 'Rules', 'Asking first', 'Finish'] as const;
 
+export const botSetupOpening = (name: string) =>
+  `Hi, I’m ${name}. Tell me in 1–2 sentences what you’d like me to do for you.`;
+
 export interface BotSetupResponse {
   status: 'pending' | 'complete';
   revision: number;

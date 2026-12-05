@@ -5,6 +5,7 @@ import { botToolAccessSchema } from '../shared/bots.ts';
 import { botObjectiveLimit, botInstructionsLimit } from '../shared/bots.ts';
 import type { ModelSelection } from '../shared/models.ts';
 import type { BotSetupDraft, BotSetupResponse, BotSetupReview } from '../shared/bot-setup.ts';
+import { botSetupOpening } from '../shared/bot-setup.ts';
 import { policySettingsSchema } from '../shared/policies.ts';
 import { decisionSettingsInput } from './decision-settings.ts';
 import { modelSelectionInput } from './models.ts';
@@ -245,7 +246,7 @@ export function createBotSetup(options: {
         ? 'Here’s what I understood. Does it look right? Tap Looks right below, or tell me what to change.'
         : objective.trim()
           ? `Hi, I’m ${name}. I already have this goal: “${objective.trim()}”. Is that still right? Tap Looks right below, or tell me what to change.`
-          : `Hi, I’m ${name}. Tell me in 1–2 sentences what you’d like me to do for you.`;
+          : botSetupOpening(name);
     if (step === 2)
       return 'Which apps should I use? I picked the tools I think I need below. Confirm them, or tell me what to change.';
     if (step === 3)

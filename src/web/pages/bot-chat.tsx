@@ -109,7 +109,6 @@ export function BotChat({
     ),
   );
   const setup = useBotSetup(bot, `${version}:${pending}`);
-  const lastAssistant = page?.messages.filter((message) => message.role === 'assistant').at(-1);
   return (
     <div className="bot-chat-route chat-surface">
       <ChatTop bot={bot} toolsRef={setTools} />
@@ -149,12 +148,7 @@ export function BotChat({
             }
             after={
               pending ? (
-                <BotSetupCards
-                  bot={bot}
-                  setup={setup}
-                  ask={ask}
-                  lastAssistant={lastAssistant?.text}
-                />
+                <BotSetupCards bot={bot} setup={setup} ask={ask} />
               ) : (
                 <ScheduleOffer bot={bot} ask={ask} />
               )
