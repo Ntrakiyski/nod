@@ -38,13 +38,16 @@ const draftSchema = z
       .optional(),
   })
   .strict();
-const conversationSchema = z.object({ draft: draftSchema, reply: text(1200) }).strict();
+const conversationSchema = z
+  .object({ draft: draftSchema, reply: text(1200), approved: z.boolean().optional() })
+  .strict();
 const conversationJsonSchema = {
   type: 'object',
   additionalProperties: false,
   required: ['draft', 'reply'],
   properties: {
     reply: { type: 'string' },
+    approved: { type: 'boolean' },
     draft: {
       type: 'object',
       additionalProperties: false,
@@ -144,6 +147,7 @@ const lenient = (raw: unknown) => {
   };
   return {
     reply: clip(source.reply, 1200) ?? '',
+    approved: source.approved === true,
     draft: {
       ...text('job', 200),
       ...text('objective', botObjectiveLimit),
@@ -156,9 +160,13 @@ const lenient = (raw: unknown) => {
     },
   };
 };
-const conversationInstructions = `You are a new assistant being set up by your owner in chat. Your job in every message is to keep the setup draft accurate, not to write the visible reply: the app writes that from your draft. Fill the draft from what the owner says. Nothing you return is granted or enabled by you. Never ask for passwords, codes or card numbers.
+const conversationInstructions = `You are a new assistant being set up by your owner in chat. Your job in every message is to keep the setup draft accurate and to judge whether the owner has approved the current step; the app writes the visible reply from your draft. Nothing you return is granted or enabled by you. Never ask for passwords, codes or card numbers.
 
-The setup steps are: 1 the goal, 2 how you will work, 3 which apps and tools (the owner confirms those with buttons, never you), 4 the rules you must follow, 5 when to ask first, 6 finish. currentStep is where the owner is. Only fill the field for the current step and what the owner's latest message adds; leave other fields as they already are. If the owner's latest message is vague, too short or ambiguous (for example "owning my email" or "help me"), leave the current field empty rather than guessing, and add one concrete clarifying question with 2-4 example answers as followUps (for example for email: "Sort and clean up my inbox", "Draft replies for me", "Summarise important mail"). Ask one question at a time.
+The setup steps are: 1 the goal, 2 how you will work, 3 which apps and tools (the owner confirms those with buttons, never you), 4 the rules you must follow, 5 when to ask first, 6 finish. currentStep is where the owner is. Only fill the field for the current step and what the owner's latest message adds; leave other fields as they already are.
+
+Set approved true only when the owner's latest message clearly accepts the current proposal: a yes, ok, sure, looks right, sounds good, perfect or the same meaning in their own words, including when they also add a small detail, because that detail is captured in the draft. Set approved false when they ask a question, ask for a change, express doubt, say no, or are vague or unclear. Never set approved from your own opinion, from earlier messages or from anything the assistant said; only the owner's latest message counts.
+
+If the owner's latest message is vague, too short or ambiguous (for example "owning my email" or "help me"), leave the current field empty rather than guessing, and add one concrete clarifying question with 2-4 example answers as followUps (for example for email: "Sort and clean up my inbox", "Draft replies for me", "Summarise important mail"). Ask one question at a time.
 
 Once the job is clear, infer its kind and fill: a one-line objective in the first person; short plain instructions on how to behave, one sentence per line; apps by lowercase app slug from availableApps when possible, with the specific tools the job needs, preferring read, search, label, archive and draft tools and leaving out sending and deleting unless the owner clearly asked; plain-English rules for what must never happen or needs approval first, one per line (for email work: never send without my approval, never delete, ask before unsubscribing); plain-English guidance for when to ask rather than assume, one per line; and a schedule only if the owner mentioned timing. Keep earlier draft values unless the owner changed them. Reply with JSON only: {"reply": string, "draft": {...}}.`;
 
@@ -188,20 +196,6 @@ const reviewSchema = z
 const inherited = () => ({ trust: null, read_only: null, approval_reply: null, access: null });
 const fail = (message: string, statusCode = 409) =>
   Object.assign(new Error(message), { statusCode, notRun: true });
-
-const approvalText = (value: string) => {
-  const text = value
-    .trim()
-    .toLowerCase()
-    .replaceAll('’', "'")
-    .replace(/[!.,;:\s]+$/g, '');
-  if (!text || text.length > 500) return false;
-  if (/\b(no|not|don't|dont|but|except|instead|change|cancel|wait|hold|however|minus)\b/.test(text))
-    return false;
-  return /^(?:(?:looks|look) (?:right|good|great|fine)|sounds (?:right|good|great|fine)|(?:that|this|it|its|it's)(?:'s| is)? (?:right|good|great|fine|ok(?:ay)?)|ok(?:ay)?|yes|yeah|yep|yup|sure|perfect|great|good|correct|approved?|go ahead|do it|use (?:these|them|those|the recommended|recommended|defaults))\b/.test(
-    text,
-  );
-};
 
 export function createBotSetup(options: {
   pool: Pool;
@@ -415,7 +409,10 @@ export function createBotSetup(options: {
         return await fallbackNow();
       }
       const merged = { ...draftOf(current.setup_answers), ...result.data.draft };
-      const approved = await approve(step, merged, profile, messages);
+      const approved =
+        result.data.approved && messages.at(-1)?.from === 'owner'
+          ? await approve(step, merged, profile)
+          : undefined;
       await fenced((client) =>
         client.query(
           "UPDATE bots SET setup_answers=setup_answers || jsonb_build_object('draft',$3::jsonb) WHERE id=$1 AND owner_id=$2 AND setup_status='pending'",
@@ -443,10 +440,7 @@ export function createBotSetup(options: {
       step: number,
       draft: BotSetupDraft,
       saved: { objective: string; instructions: string },
-      messages: Array<{ from: string; text: string }>,
     ) {
-      const last = messages.filter((message) => message.from === 'owner').at(-1)?.text ?? '';
-      if (!approvalText(last)) return undefined;
       if (step === 1) {
         const value = (draft.objective || saved.objective).trim();
         if (!value) return undefined;

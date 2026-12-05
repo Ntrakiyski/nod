@@ -5202,10 +5202,16 @@ describe('decision settings', { skip: !process.env.TEST_DATABASE_URL }, () => {
     const chat = createBotSetup({
       pool: database,
       ownerId: chatOwner,
-      generate: async () => ({
-        reply: 'Does that look right?',
-        draft: { objective: 'Keep my inbox tidy' },
-      }),
+      generate: async (_turnId, _instructions, input) => {
+        const messages =
+          (input as { messages?: Array<{ from: string; text: string }> }).messages ?? [];
+        const last = [...messages].reverse().find((message) => message.from === 'owner')?.text;
+        return {
+          reply: '',
+          approved: /^looks right/i.test(last ?? ''),
+          draft: { objective: 'Keep my inbox tidy' },
+        };
+      },
     });
     const signal = new AbortController().signal;
     const objectiveOf = async () =>
