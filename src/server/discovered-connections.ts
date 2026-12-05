@@ -1555,6 +1555,16 @@ export async function createDiscoveredConnections(
     );
     return { accounts };
   }
+  async function pathTools(connectionId: string, pathId: string, signal?: AbortSignal) {
+    const row = await account(connectionId);
+    const path = row.paths.find(
+      (entry): entry is Extract<AccessPath, { kind: 'mcp' }> =>
+        entry.id === pathId && entry.kind === 'mcp',
+    );
+    if (!path || row.reconnect_required) return [];
+    const { tools } = await catalog(row, path, signal ?? AbortSignal.timeout(20_000), true);
+    return tools.map(summarizeTool);
+  }
   async function servers(turnId?: string): Promise<ConnectedMcpServer[]> {
     const policy = await toolAccess.policy(turnId);
     const rows = (
@@ -2027,6 +2037,7 @@ export async function createDiscoveredConnections(
     reconnect,
     search,
     servers,
+    pathTools,
     validate: async (action: string, args: Record<string, unknown>, client?: PoolClient) => {
       await selected(action, args, client);
     },

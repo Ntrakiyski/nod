@@ -2718,6 +2718,44 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
   }, 5000);
   timer.unref();
 
+  async function managedTools(id: string, query?: string, signal?: AbortSignal) {
+    const connection = async () =>
+      (await connectionRows(configuredOwner)).find(
+        (entry) =>
+          entry.id === id &&
+          entry.account_id &&
+          entry.account_active &&
+          !entry.revoked &&
+          entry.slug !== retiredNotionMcp &&
+          configurationMatches(entry),
+      );
+    const row = await connection();
+    if (!row) throw new IntegrationError('This connected account is unavailable.', 404);
+    const bounded = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
+      : AbortSignal.timeout(20_000);
+    const { tools } = await withAccountSession(configuredOwner, [row], bounded, (session) =>
+      session.search(
+        `${row.slug} ${query ?? 'list tools to search, read, create, update and delete'}`,
+        bounded,
+      ),
+    );
+    if ((await connection())?.account_id !== row.account_id)
+      throw new IntegrationError('This connected account changed.', 409);
+    return Object.entries(z.record(z.string(), z.unknown()).parse(tools))
+      .filter(([name]) => matchingService(name, [row.slug]) === row.slug)
+      .map(([name, value]) => {
+        const description = z.object({ description: z.string().optional() }).safeParse(value);
+        return {
+          ...summarizeTool({
+            name: name.slice(row.slug.length + 1),
+            description: description.success ? description.data.description : undefined,
+          }),
+          name,
+        };
+      });
+  }
+
   function registerRoutes(app: FastifyInstance) {
     app.addHook('onClose', async () => {
       closed = true;
@@ -2766,39 +2804,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
             .object({ query: z.string().trim().min(1).max(200).optional() })
             .strict()
             .parse(request.query);
-          const connection = async () =>
-            (await connectionRows(configuredOwner)).find(
-              (entry) =>
-                entry.id === id &&
-                entry.account_id &&
-                entry.account_active &&
-                !entry.revoked &&
-                entry.slug !== retiredNotionMcp &&
-                configurationMatches(entry),
-            );
-          const row = await connection();
-          if (!row) throw new IntegrationError('This connected account is unavailable.', 404);
-          const signal = AbortSignal.timeout(20_000);
-          const { tools } = await withAccountSession(configuredOwner, [row], signal, (session) =>
-            session.search(
-              `${row.slug} ${query ?? 'list tools to search, read, create, update and delete'}`,
-              signal,
-            ),
-          );
-          if ((await connection())?.account_id !== row.account_id)
-            throw new IntegrationError('This connected account changed.', 409);
-          const listed = Object.entries(z.record(z.string(), z.unknown()).parse(tools))
-            .filter(([name]) => matchingService(name, [row.slug]) === row.slug)
-            .map(([name, value]) => {
-              const description = z.object({ description: z.string().optional() }).safeParse(value);
-              return {
-                ...summarizeTool({
-                  name: name.slice(row.slug.length + 1),
-                  description: description.success ? description.data.description : undefined,
-                }),
-                name,
-              };
-            });
+          const listed = await managedTools(id, query);
           return reply.header('Cache-Control', 'no-store').send(listed);
         },
       );
@@ -3236,6 +3242,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
     watchState,
     assertOffered,
     assertToolAccess,
+    managedTools,
     execute,
     executeApproved,
     serviceWait,
