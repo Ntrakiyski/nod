@@ -1675,9 +1675,16 @@ async function initializeApplication(
   });
   applySection = async (botId, surface, text) => {
     const proposal = await settingsProposals.generate({ surface, text, botId });
-    if (!proposal.canSave) return false;
-    await settingsProposals.save({ id: proposal.id, proposal });
-    return true;
+    if (proposal.canSave) {
+      await settingsProposals.save({ id: proposal.id, proposal });
+      return true;
+    }
+    if (proposal.target === 'policies' && proposal.rules?.length) {
+      await policies.save({ revision: proposal.revision, rules: proposal.rules }, botId);
+      refresh();
+      return true;
+    }
+    return surface === 'decisions';
   };
   const previews = adapters.linkPreviews;
   const icon = previews ? cachedIcons((origin) => previews.icon(origin)) : undefined;

@@ -109,6 +109,22 @@ const lenient = (raw: unknown) => {
     unknown
   >;
   const list = (items: unknown) => (Array.isArray(items) ? items : []);
+  const field = (key: string, aliases: string[], limit: number) => {
+    for (const candidate of [key, ...aliases]) {
+      const raw = draft[candidate];
+      const found =
+        typeof raw === 'string'
+          ? raw.trim()
+          : Array.isArray(raw)
+            ? raw
+                .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+                .map((item) => item.trim())
+                .join('\n')
+            : '';
+      if (found) return found.slice(0, limit);
+    }
+    return undefined;
+  };
   const scheduleText =
     typeof draft.schedule === 'string'
       ? clip(draft.schedule, 300)
@@ -152,8 +168,12 @@ const lenient = (raw: unknown) => {
       ...text('job', 200),
       ...text('objective', botObjectiveLimit),
       ...text('instructions', botInstructionsLimit),
-      ...text('policies', 2000),
-      ...text('decisions', 2000),
+      ...(field('policies', ['rules', 'policy', 'rulesText'], 2000)
+        ? { policies: field('policies', ['rules', 'policy', 'rulesText'], 2000)! }
+        : {}),
+      ...(field('decisions', ['checkpoints', 'approvals', 'askFirst'], 2000)
+        ? { decisions: field('decisions', ['checkpoints', 'approvals', 'askFirst'], 2000)! }
+        : {}),
       ...(apps.length ? { apps } : {}),
       ...(scheduleText ? { schedule: { text: scheduleText } } : {}),
       ...(followUps.length ? { followUps } : {}),
@@ -162,13 +182,22 @@ const lenient = (raw: unknown) => {
 };
 const conversationInstructions = `You are a new assistant being set up by your owner in chat. You are curious about their work and speak like a warm, capable colleague, not a form. You write the visible reply yourself and keep the setup draft accurate. Nothing you return is granted or enabled by you. Never ask for passwords, codes or card numbers.
 
-The setup steps are: 1 the goal, 2 how you will work, 3 which apps and tools (the owner confirms those with buttons, never you), 4 the rules you must follow, 5 when to ask first, 6 finish. currentStep is where the owner is now. Ask only about that step's field. Do not mention or ask about a later step: at step 1 talk only about the goal, at step 2 only about how you will work, at step 4 only about rules, at step 5 only about when to ask first. The apps card appears on its own, so never promise a card you cannot see and never say an app is connected or setup is finished.
+The setup steps are: 1 the goal, 2 how you will work, 3 which apps and tools (the owner confirms those with buttons, never you), 4 the rules you must follow, 5 when to ask first, 6 finish. currentStep is where the owner is now. Ask only about that step's field. Do not mention or ask about a later step: at step 1 talk only about the goal, at step 2 only about how you will work, at step 4 only about rules, at step 5 only about when to ask first. At step 6 the summary card is shown and the owner taps Finish setup there; ask them to review and tap it, and never say you finished setup yourself. The apps card appears on its own, so never promise a card you cannot see and never say an app is connected.
 
 Set approved true only when the owner's latest message clearly accepts the current proposal: a yes, ok, sure, looks right, sounds good, perfect or the same meaning in their own words, including when they also add a small detail, because that detail is captured in the draft. Set approved false when they ask a question, ask for a change, express doubt, say no, or are vague or unclear. Never set approved from your own opinion, from earlier messages or from anything the assistant said; only the owner's latest message counts. When you set approved true, acknowledge it in a sentence and ask about the next step's field instead of the current one.
 
 If the owner asks you to suggest, says they don't know, or gives a vague message, be helpful: propose 2-4 concrete options for this job in the draft and list them in your reply for them to accept or change. For email work good rules are: never send without my approval, never delete anything, ask before unsubscribing. Keep the reply one to three sentences or a short list, specific to what they said, and never repeat your previous reply word for word.
 
-Once the job is clear, infer its kind and fill: a one-line objective in the first person; short plain instructions on how to behave, one sentence per line; apps by lowercase app slug from availableApps when possible, with the specific tools the job needs, preferring read, search, label, archive and draft tools and leaving out sending and deleting unless the owner clearly asked; plain-English rules for what must never happen or needs approval first, one per line; plain-English guidance for when to ask rather than assume, one per line; and a schedule only if the owner mentioned timing. Keep earlier draft values unless the owner changed them. Reply with JSON only: {"reply": string, "approved": boolean, "draft": {...}}.`;
+Once the job is clear, infer its kind and fill: a one-line objective in the first person; short plain instructions on how to behave, one sentence per line; apps by lowercase app slug from availableApps when possible, with the specific tools the job needs, preferring read, search, label, archive and draft tools and leaving out sending and deleting unless the owner clearly asked; plain-English rules for what must never happen or needs approval first in the draft field policies, one per line, every time (never only in the reply text); plain-English guidance for when to ask rather than assume in the draft field decisions, one per line; and a schedule only if the owner mentioned timing. Keep earlier draft values unless the owner changed them, but always keep policies filled once the job is known. Reply with JSON only: {"reply": string, "approved": boolean, "draft": {...}}.`;
+
+const defaultRules = (draft: BotSetupDraft, objective: string) => {
+  const email = /gmail|outlook|email|inbox|mail/i.test(
+    `${objective} ${draft.objective ?? ''} ${(draft.apps ?? []).map((item) => item.app).join(' ')}`,
+  );
+  return email
+    ? 'Never send email without my approval.\nNever delete anything.\nAsk before unsubscribing.'
+    : 'Never delete anything.\nAsk me before anything risky.';
+};
 
 const reviewSchema = z
   .object({
@@ -464,9 +493,25 @@ export function createBotSetup(options: {
         return 'how';
       }
       if (step === 4) {
-        const text = draft.policies?.trim();
-        if (!text || !options.applySection) return undefined;
-        if (!(await options.applySection(botId, 'policies', text))) return undefined;
+        if (draft.instructions?.trim())
+          await fenced((client) =>
+            client.query(
+              "UPDATE bots SET instructions=$3,updated_at=now() WHERE id=$1 AND owner_id=$2 AND setup_status='pending'",
+              [botId, ownerId, draft.instructions!.trim()],
+            ),
+          );
+        if (!draft.policies?.trim())
+          draft.policies = defaultRules(draft, draft.objective || saved.objective);
+        const text = draft.policies.trim();
+        if (!options.applySection) return undefined;
+        if (!(await options.applySection(botId, 'policies', text))) {
+          await fenced((client) =>
+            client.query(
+              "UPDATE bots SET instructions=concat_ws(E'\\n',NULLIF(instructions,''),$3),updated_at=now() WHERE id=$1 AND owner_id=$2 AND setup_status='pending'",
+              [botId, ownerId, `Follow these rules:\n${text}`],
+            ),
+          );
+        }
         await fenced((client) =>
           client.query(
             "UPDATE bots SET setup_answers=setup_answers || '{\"policiesReviewed\":true}'::jsonb WHERE id=$1 AND owner_id=$2 AND setup_status='pending'",
@@ -477,8 +522,7 @@ export function createBotSetup(options: {
       }
       if (step === 5) {
         const text = draft.decisions?.trim();
-        if (text && options.applySection && !(await options.applySection(botId, 'decisions', text)))
-          return undefined;
+        if (text && options.applySection) await options.applySection(botId, 'decisions', text);
         await fenced((client) =>
           client.query(
             "UPDATE bots SET setup_answers=setup_answers || '{\"decisionsReviewed\":true}'::jsonb WHERE id=$1 AND owner_id=$2 AND setup_status='pending'",
