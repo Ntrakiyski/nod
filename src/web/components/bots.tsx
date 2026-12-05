@@ -39,8 +39,7 @@ import {
 } from './ui';
 import { EmojiCatalog } from './emoji-picker';
 import { BotToolAccessSettings } from './bot-tool-access';
-import { Policies } from '../pages/policies';
-import { Decisions } from '../pages/decisions';
+import { BotDecisions, BotPolicies } from './bot-rules';
 
 function plain(event: MouseEvent) {
   return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0);
@@ -1028,7 +1027,7 @@ export function BotPanel({
                   <span>Policies</span>
                 </summary>
                 <div className="panel-row-body">
-                  <Policies key={bot.id} botId={bot.id} onDirtyChange={setPolicyDirty} />
+                  <BotPolicies key={bot.id} botId={bot.id} onDirtyChange={setPolicyDirty} />
                 </div>
               </details>
               <details className="panel-row panel-disclosure">
@@ -1036,7 +1035,7 @@ export function BotPanel({
                   <span>Decisions</span>
                 </summary>
                 <div className="panel-row-body">
-                  <Decisions key={bot.id} botId={bot.id} onDirtyChange={setDecisionDirty} />
+                  <BotDecisions key={bot.id} botId={bot.id} onDirtyChange={setDecisionDirty} />
                 </div>
               </details>
               <div className="panel-row">

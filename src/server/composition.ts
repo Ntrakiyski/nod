@@ -238,7 +238,9 @@ import { createTriage, getPreferences } from './triage.ts';
 import { createTasks } from './tasks.ts';
 import { botAction, botChange, botCreate, createBots } from './bots.ts';
 import { createBotSetup } from './bot-setup.ts';
-import { createSettingsProposals } from './settings-proposals.ts';
+import { createSettingsProposals, type ProposalTool } from './settings-proposals.ts';
+import { botToolAllowed } from './bot-tool-access.ts';
+import { ownedBotConfiguration } from './bot-configuration.ts';
 import { createActivity, createActivityLine } from './activity.ts';
 import {
   checkedKeyStore,
@@ -1596,6 +1598,55 @@ async function initializeApplication(
     refresh,
     run: (work) => ledger.forOwner(work),
     safeError: safeIntegrationFailure,
+    tools: async (botId, signal) => {
+      const { tool_access: access } = await ownedBotConfiguration(pool, ownerId, botId);
+      const allowed = (connectionId: string, pathId?: string, tool?: string) =>
+        botToolAllowed(access, connectionId, pathId, tool);
+      const connections = (await integrations.list(ownerId, { refresh: false })).filter(
+        (connection) =>
+          connection.status === 'connected' && !connection.savedLogin && connection.connectionId,
+      );
+      const found = await Promise.all(
+        connections.map(async (connection): Promise<ProposalTool[]> => {
+          const connectionId = connection.connectionId!;
+          try {
+            if (connection.managedTools) {
+              if (!allowed(connectionId)) return [];
+              return (await integrations.managedTools(connectionId, undefined, signal))
+                .filter((tool) => allowed(connectionId, undefined, tool.name))
+                .map((tool) => ({
+                  connectionId,
+                  action: tool.name,
+                  service: connection.name,
+                  description: tool.description,
+                }));
+            }
+            const paths = (connection.accessPaths ?? []).filter(
+              (path) => path.kind === 'mcp' && allowed(connectionId, path.id),
+            );
+            return (
+              await Promise.all(
+                paths.map(async (path) =>
+                  (await discovered.pathTools(connectionId, path.id, signal))
+                    .filter((tool) => allowed(connectionId, path.id, tool.name))
+                    .map((tool) => ({
+                      connectionId,
+                      pathId: path.id,
+                      action: 'CONNECTED_MCP_CALL',
+                      tool: tool.name,
+                      service: connection.name,
+                      description: tool.description,
+                    })),
+                ),
+              )
+            ).flat();
+          } catch {
+            return [];
+          }
+        }),
+      );
+      return found.flat();
+    },
     generate: (instructions, input, signal, _question, responseSchema) =>
       onboardingCurator.configured
         ? onboardingCurator.curate(

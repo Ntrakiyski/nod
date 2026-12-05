@@ -4575,6 +4575,198 @@ describe('decision settings', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.equal(evaluatorCalls, 0);
   });
 
+  test('plain-English tool rules use only the bot’s real tools and block just those calls', async (t) => {
+    const { createSettingsProposals } = await import('../src/server/settings-proposals.ts');
+    const { PolicyError } = await import('../src/server/policies.ts');
+    const schema = `test_tool_rules_${randomUUID().replaceAll('-', '')}`;
+    const root = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    await root.query(`CREATE SCHEMA ${schema}`);
+    const database = new pg.Pool({
+      connectionString: process.env.TEST_DATABASE_URL,
+      options: `-c search_path=${schema}`,
+      max: 3,
+    });
+    t.after(async () => {
+      await database.end();
+      await root.query(`DROP SCHEMA ${schema} CASCADE`);
+      await root.end();
+    });
+    await database.query(`
+      CREATE TABLE bots(id uuid PRIMARY KEY,owner_id text,job text DEFAULT '',objective text DEFAULT '',instructions text DEFAULT '',model jsonb DEFAULT '{}',tool_access jsonb DEFAULT '{"mode":"selected","grants":[]}',archived_at timestamptz,updated_at timestamptz DEFAULT now());
+      ${botConfigurationMigration}
+      CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,bot_id uuid,source text DEFAULT 'user',background boolean DEFAULT false,session_id uuid,bot_config_revision integer DEFAULT 0,bot_setup_pending boolean DEFAULT false);
+      CREATE TABLE model_connections(id uuid PRIMARY KEY,owner_id text,provider text,method text,status text,models jsonb,created_at timestamptz DEFAULT now());
+      CREATE TABLE app_connections(id uuid PRIMARY KEY,owner_id text,slug text,account_id text,account_email text,account_active boolean DEFAULT true,revoked boolean DEFAULT false,configuration_id text,watch_revision integer DEFAULT 0);
+      CREATE TABLE discovered_connections(id uuid PRIMARY KEY,owner_id text,paths jsonb);
+    `);
+    const ownerId = 'synthetic-tool-rule-owner';
+    const botId = randomUUID();
+    const gmail = randomUUID();
+    const notion = randomUUID();
+    const notionPath = randomUUID();
+    await database.query("INSERT INTO bots(id,owner_id,setup_status) VALUES($1,$2,'complete')", [
+      botId,
+      ownerId,
+    ]);
+    await database.query(
+      "INSERT INTO app_connections(id,owner_id,slug,account_id) VALUES($1,$2,'gmail','synthetic')",
+      [gmail, ownerId],
+    );
+    await database.query('INSERT INTO discovered_connections(id,owner_id,paths) VALUES($1,$2,$3)', [
+      notion,
+      ownerId,
+      JSON.stringify([{ id: notionPath, kind: 'mcp' }]),
+    ]);
+    const turn = { threadId: randomUUID(), turnId: randomUUID() };
+    await database.query('INSERT INTO turns(id,owner_id,bot_id) VALUES($1,$2,$3)', [
+      turn.turnId,
+      ownerId,
+      botId,
+    ]);
+    const policies = await createPolicies({ pool: database, ownerId });
+    const decisions = createDecisionSettings({
+      database,
+      ownerId,
+      typesafeConfigured: () => false,
+      defaultView: () => ({ effective: 'Synthetic default', available: true }),
+      defaults: async () => {
+        throw new Error('Unexpected evaluator sample.');
+      },
+      llm: async () => {
+        throw new Error('Unexpected evaluator sample.');
+      },
+      native: async () => {
+        throw new Error('Unexpected evaluator sample.');
+      },
+      run: (work) => work(),
+      safeError: String,
+    });
+    await decisions.initialize();
+    const catalog = [
+      { connectionId: gmail, action: 'GMAIL_DELETE_MESSAGE', service: 'Gmail', description: '' },
+      { connectionId: gmail, action: 'GMAIL_MOVE_TO_TRASH', service: 'Gmail', description: '' },
+      { connectionId: gmail, action: 'GMAIL_SEND_EMAIL', service: 'Gmail', description: '' },
+      { connectionId: gmail, action: 'GMAIL_FETCH_EMAILS', service: 'Gmail', description: '' },
+      {
+        connectionId: notion,
+        pathId: notionPath,
+        action: 'CONNECTED_MCP_CALL',
+        tool: 'delete-page',
+        service: 'Notion',
+        description: '',
+      },
+    ];
+    let offered: Array<{ id: string; name: string }> = [];
+    let response: unknown;
+    const service = createSettingsProposals({
+      pool: database,
+      ownerId,
+      policies,
+      decisions,
+      run: (work) => work(),
+      safeError: String,
+      tools: async (id) => (id === botId ? catalog : []),
+      generate: async (_instructions, input) => {
+        offered = (input as { untrustedMetadata: { tools: typeof offered } }).untrustedMetadata
+          .tools;
+        return response;
+      },
+    });
+    const ids = (...names: string[]) =>
+      names.map((name) => offered.find((tool) => tool.name === name)?.id ?? 'missing');
+    // First call learns the offered ids; the model may only pick from them.
+    response = { conflict: false, clauses: [{ index: 0, kind: 'judgment' }] };
+    await service.generate({ surface: 'policies', text: 'Be careful.', botId });
+    assert.deepEqual(
+      offered.map((tool) => tool.name),
+      catalog.map((tool) => tool.tool ?? tool.action),
+    );
+    response = {
+      conflict: false,
+      clauses: [
+        {
+          index: 0,
+          kind: 'tool_rule',
+          effect: 'deny',
+          label: 'Never delete emails',
+          toolIds: [...ids('GMAIL_DELETE_MESSAGE', 'GMAIL_MOVE_TO_TRASH', 'delete-page'), 't999'],
+        },
+        { index: 1, kind: 'tool_rule', effect: 'ask', label: 'Ask before archiving', toolIds: [] },
+      ],
+    };
+    const proposal = await service.generate({
+      surface: 'policies',
+      text: 'Never delete emails. Ask before archiving.',
+      botId,
+    });
+    assert.deepEqual(
+      proposal.clauses.map((clause) => clause.status),
+      ['enforced', 'unsupported'],
+    );
+    assert.match(proposal.clauses[1].interpretation, /no tool for that, so there’s nothing to/);
+    assert.equal(proposal.canSave, true);
+    assert.deepEqual(
+      proposal.rules?.map((rule) => [rule.name, rule.effect, rule.botId, rule.match]),
+      [
+        ['Never delete emails', 'deny', botId, { action: 'GMAIL_DELETE_MESSAGE' }],
+        ['Never delete emails', 'deny', botId, { action: 'GMAIL_MOVE_TO_TRASH' }],
+        [
+          'Never delete emails',
+          'deny',
+          botId,
+          {
+            action: 'CONNECTED_MCP_CALL',
+            tool: 'delete-page',
+            connectionId: notion,
+            pathId: notionPath,
+          },
+        ],
+      ],
+    );
+    assert(proposal.rules?.every((rule) => rule.match.action !== '*'));
+    await service.save({ id: proposal.id, proposal });
+    // Changing a bot's policies requires re-accepting setup; simulate that and fresh work.
+    await database.query("UPDATE bots SET setup_status='complete' WHERE id=$1", [botId]);
+    await database.query(
+      'UPDATE turns SET bot_config_revision=(SELECT config_revision FROM bots WHERE id=$1) WHERE bot_id=$1',
+      [botId],
+    );
+    for (const [action, args] of [
+      ['GMAIL_DELETE_MESSAGE', { connectionId: gmail }],
+      ['GMAIL_MOVE_TO_TRASH', { connectionId: gmail }],
+      ['CONNECTED_MCP_CALL', { connectionId: notion, pathId: notionPath, tool: 'delete-page' }],
+    ] as const)
+      await assert.rejects(policies.check(turn, action, args), PolicyError);
+    for (const [action, args] of [
+      ['GMAIL_SEND_EMAIL', { connectionId: gmail }],
+      ['GMAIL_FETCH_EMAILS', { connectionId: gmail }],
+      ['CONNECTED_MCP_CALL', { connectionId: notion, pathId: notionPath, tool: 'get-page' }],
+    ] as const)
+      assert.equal((await policies.check(turn, action, args)).effect, 'allow');
+    // Another bot is unaffected; a hallucinated-only pick is unenforceable, never invented.
+    const chat = { threadId: randomUUID(), turnId: randomUUID() };
+    await database.query('INSERT INTO turns(id,owner_id,bot_id) VALUES($1,$2,NULL)', [
+      chat.turnId,
+      ownerId,
+    ]);
+    assert.equal(
+      (await policies.check(chat, 'GMAIL_DELETE_MESSAGE', { connectionId: gmail })).effect,
+      'allow',
+    );
+    response = {
+      conflict: false,
+      clauses: [{ index: 0, kind: 'tool_rule', effect: 'deny', toolIds: ['t999', 'GMAIL_X'] }],
+    };
+    const invented = await service.generate({ surface: 'policies', text: 'Never X.', botId });
+    assert.equal(invented.clauses[0].status, 'unsupported');
+    assert.equal(invented.canSave, false);
+    response = {
+      conflict: false,
+      clauses: [{ index: 0, kind: 'judgment', toolIds: ids('GMAIL_SEND_EMAIL') }],
+    };
+    await assert.rejects(service.generate({ surface: 'policies', text: 'Be nice.', botId }));
+  });
+
   test('legacy bot review preserves work and grants, scoped saves cannot weaken inherited policy and exact acceptance persists', async (t) => {
     const schema = `test_bot_review_${randomUUID().replaceAll('-', '')}`;
     const root = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
