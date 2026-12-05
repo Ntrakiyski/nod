@@ -17,21 +17,15 @@ You can also ask Nod or any bot in chat, for example "Make me a bot called Penny
 
 ## Finish setup
 
-Every new bot starts with **Needs setup**. Answer its objective and instructions questions, then review existing app accounts, Policies, and Decisions. Answers save only when you select the matching save button. They resume when you return.
+Every new bot starts with **Needs setup**, and its chat opens with the bot asking what you'd like it to do. Answer in a sentence or two. The bot works out the kind of job, drafts its goal and how it should work, suggests the apps and tools it needs, proposes rules and when to ask you, and asks short follow-up questions with quick answers. A line above each card shows the current step: About you, Apps, Rules, Asking first, Finish.
 
-Setup cannot read your mailbox, open a browser or sandbox, delegate, start ordinary work, or resume an approval. A conversational “yes” or a model saying setup is complete never unlocks the bot. Only your **Finish setup** action accepts the exact current saved review.
+The bot only drafts. Nothing is saved, granted or turned on until you tap the card: **Looks right** saves the goal and instructions, **Use these** saves the selected tools (sending and deleting stay off unless you turn them on), **Accept** saves the proposed rules, and **Use recommended** keeps the default asking behaviour. An app that isn't connected shows a **Connect** button that opens Apps. **Skip — use recommended settings** keeps the current rules and the default asking behaviour. **Edit details** opens the bot's full settings.
 
-**Setup conversation** uses the bot’s chat history and asks about the next saved section. It is read-only guidance and works without a model call. Messages do not save answers or settings; use the explicit save controls. The plain-English Policies and Decisions editors can generate proposals separately when a model is available.
+Setup chat cannot read your mailbox, open a browser or sandbox, delegate, start ordinary work, or resume an approval. A conversational “yes” or a model saying setup is complete never unlocks the bot. Only your **Finish setup** tap on the summary card accepts the exact current saved settings; a change after the summary appeared makes it refuse, and nothing is replayed. Choosing **No apps, just chat** finishes without app access. Never enter credentials into setup chat. Without a model the bot still asks each question; you answer through the cards.
 
-The full summary includes selected tools, inherited restrictions, and evaluator routing. A change after review makes Finish setup refuse. Reload the review; your inputs remain. No failed or interrupted save is automatically replayed.
+If you mention timing, such as checking every 15 minutes, the bot offers a schedule card after you finish setup. A schedule is created only when you confirm it.
 
-**Use displayed platform defaults** restores platform evaluator inheritance for this bot. It keeps this bot’s saved policies and finite app grants. It does not connect accounts, grant future tools, or finish setup automatically. Review the resulting summary before finishing. Platform restrictions stay live.
-
-To finish with no connected app access, explicitly select **I explicitly choose chat-only setup with no connected app access**. This does not make a missing account available or fulfill an objective that needs it. Connect required accounts separately in **Apps**. Never enter credentials into setup chat.
-
-Manual answers and defaults work without generation or evaluator samples. An unavailable work model remains unavailable; later work refuses until you fix its model selection. Tone and commercial promises remain guidance, not deterministic protection.
-
-Finishing records your review without executing the objective, approving a send, or replaying paused work. Start fresh work when you are ready.
+Existing bots that need review get the same chat, prefilled with their saved goal.
 
 Work queued while setup was pending stays refused even if the saved configuration revision did not change. A setup-only chat message also refuses if you finish setup before it is accepted; it cannot become an ordinary task by accident.
 

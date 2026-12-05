@@ -869,6 +869,8 @@ const PanelContext = createContext<{ shown: boolean; toggle(): void }>({
   toggle() {},
 });
 
+export const usePanel = () => useContext(PanelContext);
+
 export function PanelProvider({
   path,
   bot,

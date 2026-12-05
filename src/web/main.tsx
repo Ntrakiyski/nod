@@ -11,6 +11,7 @@ import './components/dialog.css';
 import './components/workspace-command.css';
 import './styles.css';
 import './components/tabs.css';
+import './components/bot-setup.css';
 import './components/message-actions.css';
 import './components/action-card.css';
 import './components/schedule-run.css';

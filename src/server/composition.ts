@@ -1584,6 +1584,15 @@ async function initializeApplication(
     pool,
     ownerId,
     refresh,
+    generate: (turnId, instructions, input, responseSchema, signal) =>
+      onboardingCurator.configured
+        ? ledger.withTurn(turnId, () =>
+            onboardingCurator.curate(
+              { task: 'review', instructions, input, responseSchema, automatic: false },
+              signal,
+            ),
+          )
+        : Promise.resolve(undefined),
     ...(adapters.models
       ? { modelStatus: (selection) => adapters.models!.describe(selection) }
       : {}),
@@ -2517,19 +2526,7 @@ async function initializeApplication(
         : undefined,
       mailCheck,
       executeConfirmation: approvals.executeConfirmed,
-      setupTurn: async (turn, signal) => {
-        signal.throwIfAborted();
-        const profile = (
-          await pool.query<{ id: string }>(
-            'SELECT b.id FROM turns t JOIN bots b ON b.id=t.bot_id AND b.owner_id=t.owner_id WHERE t.id=$1 AND t.owner_id=$2 AND b.archived_at IS NULL',
-            [turn.turnId, ownerId],
-          )
-        ).rows[0];
-        if (!profile) throw new Error('This bot is unavailable for setup.');
-        signal.throwIfAborted();
-        const question = await botSetup.question(profile.id);
-        return `This bot needs your setup review before it can work. ${question} Your saved settings are kept if you leave and return. No ordinary work has started.`;
-      },
+      setupTurn: (turn, signal) => botSetup.converse({ turnId: turn.turnId, signal }),
       stoppedOutcomes: approvals.stoppedOutcomes,
       bindVerificationQuestion: chatVerification.bindQuestion,
       reactToMessage: reactions.react,

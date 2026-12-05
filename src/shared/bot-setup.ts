@@ -20,6 +20,19 @@ export interface BotSetupReview {
   };
 }
 
+export interface BotSetupDraft {
+  job?: string;
+  objective?: string;
+  instructions?: string;
+  apps?: Array<{ app: string; tools: string[] }>;
+  policies?: string;
+  decisions?: string;
+  schedule?: { text: string };
+  followUps?: Array<{ question: string; choices: string[] }>;
+}
+
+export const botSetupSteps = ['About you', 'Apps', 'Rules', 'Asking first', 'Finish'] as const;
+
 export interface BotSetupResponse {
   status: 'pending' | 'complete';
   revision: number;
@@ -27,5 +40,7 @@ export interface BotSetupResponse {
   review: BotSetupReview | null;
   reason?: string;
   answers: Record<string, unknown>;
+  draft: BotSetupDraft;
+  step: number;
   question: string;
 }

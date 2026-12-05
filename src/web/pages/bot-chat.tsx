@@ -5,7 +5,12 @@ import { Button, Notice } from '../components/ui';
 import { ChatTop, BotEmpty } from '../components/bots';
 import { ChatBot, type Bot } from '../lib/bots';
 import { Chat } from './chat';
-import { BotSetup } from '../components/bot-setup';
+import {
+  BotSetupCards,
+  BotSetupGreeting,
+  ScheduleOffer,
+  useBotSetup,
+} from '../components/bot-setup';
 
 export function BotChat({
   bot,
@@ -39,6 +44,9 @@ export function BotChat({
   const [attempt, setAttempt] = useState(0);
   const [tools, setTools] = useState<HTMLDivElement | null>(null);
   const request = useRef(0);
+  const [asked, setAsked] = useState<{ id: string; text: string }>();
+  const ask = (text: string) => setAsked({ id: crypto.randomUUID(), text });
+  const pending = bot.setup?.status === 'pending';
   const chatTurns = state.turns.filter((turn) => turn.botId === bot.id);
   const version = `${chatTurns.map((turn) => `${turn.id}${turn.status}`).join()}:${bot.status}:${bot.latestReply?.id ?? ''}:${bot.lastMessage?.text ?? ''}:${bot.question ?? ''}`;
   useEffect(() => {
@@ -100,12 +108,11 @@ export function BotChat({
       [...turnIds].some((turnId) => id === `turn:${turnId}` || id.includes(turnId)),
     ),
   );
+  const setup = useBotSetup(bot, `${version}:${pending}`);
+  const lastAssistant = page?.messages.filter((message) => message.role === 'assistant').at(-1);
   return (
     <div className="bot-chat-route chat-surface">
       <ChatTop bot={bot} toolsRef={setTools} />
-      {bot.setup?.status === 'pending' && (
-        <BotSetup key={bot.id} bot={bot} refresh={refresh} messages={page?.messages} />
-      )}
       {!page && failure && (
         <div className="initial-loading">
           <Notice>{failure}</Notice>
@@ -114,7 +121,7 @@ export function BotChat({
           </Button>
         </div>
       )}
-      {page && bot.setup?.status !== 'pending' && (
+      {page && (
         <ChatBot.Provider value={bot.id}>
           <Chat
             key={bot.id}
@@ -130,7 +137,28 @@ export function BotChat({
             initialFocusMessageId={focusMessageId}
             initialFocusTaskId={focusTaskId}
             onFeedback={onFeedback}
-            empty={<BotEmpty bot={bot} />}
+            setupOnly={pending || undefined}
+            requestedMessage={asked}
+            onRequestHandled={() => setAsked(undefined)}
+            empty={
+              pending ? (
+                <BotSetupGreeting bot={bot} question={setup.data?.question} />
+              ) : (
+                <BotEmpty bot={bot} />
+              )
+            }
+            after={
+              pending ? (
+                <BotSetupCards
+                  bot={bot}
+                  setup={setup}
+                  ask={ask}
+                  lastAssistant={lastAssistant?.text}
+                />
+              ) : (
+                <ScheduleOffer bot={bot} ask={ask} />
+              )
+            }
           />
         </ChatBot.Provider>
       )}

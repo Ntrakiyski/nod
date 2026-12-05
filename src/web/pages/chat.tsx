@@ -442,11 +442,15 @@ export function Chat({
   onReturnToMemory,
   chat,
   empty,
+  setupOnly = false,
+  after,
   turnTraces = false,
   onReset,
 }: {
   chat?: Bot;
   empty?: ReactNode;
+  setupOnly?: boolean;
+  after?: ReactNode;
   turnTraces?: boolean;
   onReset?(threadId: string): Promise<unknown>;
   ownerId: string;
@@ -1697,6 +1701,7 @@ export function Chat({
         JSON.stringify({
           threadId: sentThread,
           ...(chat ? { botId: chat.id } : {}),
+          ...(setupOnly ? { setupOnly: true } : {}),
           chatClearedAt: sentChatClearedAt,
           clientMessageId: id,
           text: value,
@@ -2880,6 +2885,7 @@ export function Chat({
                   routed={connected ? routed : undefined}
                 />
               )}
+              {after}
               {connected && visible && (
                 <TaskLine
                   tasks={state.tasks ?? []}

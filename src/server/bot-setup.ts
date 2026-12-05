@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { botToolAccessSchema } from '../shared/bots.ts';
 import { botObjectiveLimit, botInstructionsLimit } from '../shared/bots.ts';
 import type { ModelSelection } from '../shared/models.ts';
-import type { BotSetupResponse, BotSetupReview } from '../shared/bot-setup.ts';
+import type { BotSetupDraft, BotSetupResponse, BotSetupReview } from '../shared/bot-setup.ts';
 import { policySettingsSchema } from '../shared/policies.ts';
 import { decisionSettingsInput } from './decision-settings.ts';
 import { modelSelectionInput } from './models.ts';
@@ -12,6 +12,81 @@ import { ownedBotConfiguration, lockConfigurationReview } from './bot-configurat
 import { transaction } from './transaction.ts';
 import { emailDigest } from './email-approval.ts';
 import { isDeepStrictEqual } from 'node:util';
+import { withTurnLock } from './thread.ts';
+
+const text = (limit: number) => z.string().trim().max(limit);
+const draftSchema = z
+  .object({
+    job: text(200).optional(),
+    objective: text(botObjectiveLimit).optional(),
+    instructions: text(botInstructionsLimit).optional(),
+    apps: z
+      .array(z.object({ app: text(80), tools: z.array(text(120)).max(30) }).strict())
+      .max(10)
+      .optional(),
+    policies: text(2000).optional(),
+    decisions: text(2000).optional(),
+    schedule: z
+      .object({ text: text(300) })
+      .strict()
+      .optional(),
+    followUps: z
+      .array(z.object({ question: text(200), choices: z.array(text(60)).min(2).max(4) }).strict())
+      .max(2)
+      .optional(),
+  })
+  .strict();
+const conversationSchema = z.object({ draft: draftSchema, reply: text(1200) }).strict();
+const conversationJsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['draft', 'reply'],
+  properties: {
+    reply: { type: 'string' },
+    draft: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        job: { type: 'string' },
+        objective: { type: 'string' },
+        instructions: { type: 'string' },
+        apps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['app', 'tools'],
+            properties: {
+              app: { type: 'string' },
+              tools: { type: 'array', items: { type: 'string' } },
+            },
+          },
+        },
+        policies: { type: 'string' },
+        decisions: { type: 'string' },
+        schedule: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['text'],
+          properties: { text: { type: 'string' } },
+        },
+        followUps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['question', 'choices'],
+            properties: {
+              question: { type: 'string' },
+              choices: { type: 'array', items: { type: 'string' } },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+const conversationInstructions = `You are a new assistant being set up by its owner in chat. You only draft suggestions; nothing you return is saved, granted or enabled until the owner taps confirm on a card. Never say a setting is saved, an app is connected or setup is finished. Never ask for passwords, codes or card numbers. From the owner's messages, infer the kind of job (for example inbox triage, scheduling, research) and update the draft: a one-line objective in the first person; short plain instructions on how to behave; apps by lowercase app slug from availableApps when possible, with the specific tools the job needs, preferring read, search, label, archive and draft tools and leaving out sending and deleting unless the owner clearly asked; plain-English rules for what must never happen or needs approval first (for email work include never send without approval, never delete, ask before unsubscribing); plain-English guidance for when to ask rather than assume; a schedule only if the owner mentioned timing; and at most two follow-up questions specific to the job with two to four short answer choices. Keep earlier draft values unless the owner changed them. The reply is one or two short friendly sentences in plain language: acknowledge what you understood, then ask only about what is still missing for the current step. Avoid technical words. Reply with JSON only.`;
 
 const reviewSchema = z
   .object({
@@ -45,6 +120,13 @@ export function createBotSetup(options: {
   ownerId: string;
   refresh?(): void;
   modelStatus?(selection: ModelSelection): { configured: boolean };
+  generate?(
+    turnId: string,
+    instructions: string,
+    input: object,
+    responseSchema: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<unknown>;
 }) {
   const { pool, ownerId } = options;
 
@@ -65,22 +147,46 @@ export function createBotSetup(options: {
     return { apps, discovered };
   }
 
+  const stepFor = (objective: string, instructions: string, answers: Record<string, unknown>) =>
+    !objective.trim() ||
+    !instructions.trim() ||
+    typeof answers.objective !== 'string' ||
+    typeof answers.instructions !== 'string'
+      ? 1
+      : !answers.appsReviewed
+        ? 2
+        : !answers.policiesReviewed
+          ? 3
+          : !answers.decisionsReviewed
+            ? 4
+            : 5;
+
   const questionFor = (
+    name: string,
     objective: string,
     instructions: string,
     answers: Record<string, unknown>,
-  ) =>
-    !objective.trim()
-      ? 'What is this bot’s one-line objective? Save your answer below, or explicitly choose chat-only setup.'
-      : !instructions.trim()
-        ? 'What instructions should it follow? Save your instructions below; they guide work but never approve actions.'
-        : !answers.appsReviewed
-          ? 'Which existing apps and exact tools does it need? Review Apps and tools, or choose no connected access.'
-          : !answers.policiesReviewed
-            ? 'What must always stop or need your approval? Review Policies and each proposed clause’s limits.'
-            : !answers.decisionsReviewed
-              ? 'When should it ask rather than assume? Review Decisions; turning off an override inherits platform routing.'
-              : 'Review the exact current summary, then use Finish setup. Finishing never runs the objective or approves a send.';
+  ) => {
+    const step = stepFor(objective, instructions, answers);
+    if (step === 1)
+      return draftOf(answers).objective
+        ? 'Here’s what I understood. Does it look right? Tap Looks right below, or tell me what to change.'
+        : objective.trim()
+          ? `Hi, I’m ${name}. I already have this goal: “${objective.trim()}”. Is that still right? Tap Looks right below, or tell me what to change.`
+          : `Hi, I’m ${name}. Tell me in 1–2 sentences what you’d like me to do for you.`;
+    if (step === 2)
+      return 'Which apps should I use? I picked the tools I think I need below. Confirm them, or tell me what to change.';
+    if (step === 3)
+      return 'What must I never do, or ask you about first? I suggested a few rules below.';
+    if (step === 4)
+      return 'When should I ask you instead of guessing? The recommended settings work for most people.';
+    return 'All set. Have a look at the summary below and tap Finish setup when you’re happy.';
+  };
+
+  const draftOf = (answers: Record<string, unknown>): BotSetupDraft => {
+    const parsed = draftSchema.safeParse(answers.draft);
+    return parsed.success ? parsed.data : {};
+  };
 
   const setupGaps = (
     objective: string,
@@ -96,15 +202,88 @@ export function createBotSetup(options: {
       answers.decisionsReviewed !== true && 'decisions review',
     ].filter((gap): gap is string => typeof gap === 'string');
 
-  async function question(botId: string, db: Pool | PoolClient = pool) {
+  async function profileOf(db: Pool | PoolClient, botId: string) {
     const current = await ownedBotConfiguration(db, ownerId, botId);
     const profile = (
-      await db.query('SELECT objective,instructions FROM bots WHERE id=$1 AND owner_id=$2', [
-        botId,
-        ownerId,
-      ])
-    ).rows[0];
-    return questionFor(profile.objective, profile.instructions, current.setup_answers);
+      await db.query<{ name: string; objective: string; instructions: string }>(
+        'SELECT name,objective,instructions FROM bots WHERE id=$1 AND owner_id=$2',
+        [botId, ownerId],
+      )
+    ).rows[0]!;
+    return { current, profile };
+  }
+
+  async function question(botId: string, db: Pool | PoolClient = pool) {
+    const { current, profile } = await profileOf(db, botId);
+    return questionFor(
+      profile.name,
+      profile.objective,
+      profile.instructions,
+      current.setup_answers,
+    );
+  }
+
+  async function converse(turn: { turnId: string; signal: AbortSignal }) {
+    const botId = (
+      await pool.query<{ bot_id: string }>(
+        'SELECT t.bot_id FROM turns t JOIN bots b ON b.id=t.bot_id AND b.owner_id=t.owner_id WHERE t.id=$1 AND t.owner_id=$2 AND b.archived_at IS NULL',
+        [turn.turnId, ownerId],
+      )
+    ).rows[0]?.bot_id;
+    if (!botId) throw new Error('This bot is unavailable for setup.');
+    const { current, profile } = await profileOf(pool, botId);
+    const fallback = questionFor(
+      profile.name,
+      profile.objective,
+      profile.instructions,
+      current.setup_answers,
+    );
+    if (!options.generate) return fallback;
+    const messages = (
+      await pool.query<{ role: string; text: string }>(
+        'SELECT role,text FROM (SELECT role,text,created_at FROM messages WHERE owner_id=$1 AND bot_id=$2 AND hidden_at IS NULL ORDER BY created_at DESC LIMIT 12) m ORDER BY created_at',
+        [ownerId, botId],
+      )
+    ).rows.map((message) => ({
+      from: message.role === 'user' ? 'owner' : 'assistant',
+      text: message.text.slice(0, 2000),
+    }));
+    const apps = (
+      await pool.query<{ slug: string }>(
+        'SELECT DISTINCT slug FROM app_connections WHERE owner_id=$1 AND account_active AND NOT revoked ORDER BY slug',
+        [ownerId],
+      )
+    ).rows.map((row) => row.slug);
+    turn.signal.throwIfAborted();
+    const result = conversationSchema.safeParse(
+      await options.generate(
+        turn.turnId,
+        conversationInstructions,
+        {
+          assistantName: profile.name,
+          currentStep: stepFor(profile.objective, profile.instructions, current.setup_answers),
+          saved: { objective: profile.objective, instructions: profile.instructions },
+          draft: draftOf(current.setup_answers),
+          availableApps: apps,
+          messages,
+        },
+        conversationJsonSchema,
+        turn.signal,
+      ),
+    );
+    if (!result.success) return fallback;
+    await withTurnLock(turn, (client) =>
+      client.query(
+        "UPDATE bots SET setup_answers=setup_answers || jsonb_build_object('draft',$3::jsonb) WHERE id=$1 AND owner_id=$2 AND setup_status='pending'",
+        [
+          botId,
+          ownerId,
+          JSON.stringify({ ...draftOf(current.setup_answers), ...result.data.draft }),
+        ],
+      ),
+    );
+    options.refresh?.();
+    return result.data.reply || fallback;
   }
 
   async function review(db: Pool | PoolClient, botId: string): Promise<BotSetupReview | null> {
@@ -170,6 +349,10 @@ export function createBotSetup(options: {
         acceptedAt: current.setup_accepted_at?.toISOString() ?? null,
         review: snapshot,
         answers: current.setup_answers,
+        draft: draftOf(current.setup_answers),
+        step: await profileOf(client, botId).then(({ profile }) =>
+          stepFor(profile.objective, profile.instructions, current.setup_answers),
+        ),
         question: await question(botId, client),
         ...(!snapshot
           ? {
@@ -362,6 +545,7 @@ export function createBotSetup(options: {
     finish,
     answer,
     question,
+    converse,
     defaults,
     registerRoutes(app: FastifyInstance) {
       app.get<{ Params: { id: string } }>('/api/bots/:id/setup', async (request) =>

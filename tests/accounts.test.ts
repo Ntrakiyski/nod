@@ -4591,7 +4591,7 @@ describe('decision settings', { skip: !process.env.TEST_DATABASE_URL }, () => {
       await root.end();
     });
     await database.query(`
-      CREATE TABLE bots(id uuid PRIMARY KEY,owner_id text,job text DEFAULT '',objective text DEFAULT '',instructions text DEFAULT '',model jsonb,tool_access jsonb DEFAULT '{"mode":"all"}',archived_at timestamptz,updated_at timestamptz DEFAULT now());
+      CREATE TABLE bots(id uuid PRIMARY KEY,owner_id text,name text DEFAULT 'Synthetic',job text DEFAULT '',objective text DEFAULT '',instructions text DEFAULT '',model jsonb,tool_access jsonb DEFAULT '{"mode":"all"}',archived_at timestamptz,updated_at timestamptz DEFAULT now());
       CREATE TABLE tasks(id uuid PRIMARY KEY,owner_id text,bot_id uuid,state text);
       CREATE TABLE schedules(id uuid PRIMARY KEY,owner_id text,bot_id uuid,enabled boolean);
       CREATE TABLE app_connections(id uuid PRIMARY KEY,owner_id text,slug text DEFAULT 'synthetic',account_id text DEFAULT 'synthetic-account',account_email text DEFAULT 'synthetic@example.test',configuration_id text DEFAULT 'synthetic-config',watch_revision integer DEFAULT 0,account_active boolean DEFAULT true,revoked boolean DEFAULT false);
