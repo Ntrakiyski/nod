@@ -274,13 +274,18 @@ export function BotToolAccessSettings({
   const [open, setOpen] = useState(false);
   return (
     <details
+      className="panel-disclosure"
       onToggle={(event) => {
         if (event.currentTarget.open) setOpen(true);
       }}
     >
-      <summary>Tool access</summary>
+      <summary className="panel-row-head">
+        <span>Tool access</span>
+      </summary>
       {open && (
-        <AccessEditor key={bot.id} bot={bot} onSaved={onSaved} onDirtyChange={onDirtyChange} />
+        <div className="panel-row-body">
+          <AccessEditor key={bot.id} bot={bot} onSaved={onSaved} onDirtyChange={onDirtyChange} />
+        </div>
       )}
     </details>
   );

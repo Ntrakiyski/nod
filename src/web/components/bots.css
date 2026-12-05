@@ -642,6 +642,40 @@ button.panel-row-head {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.panel-disclosure > summary {
+  cursor: pointer;
+  list-style: none;
+}
+.panel-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+.panel-disclosure > summary::after {
+  content: '';
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-right: 1.5px solid var(--muted-foreground);
+  border-bottom: 1.5px solid var(--muted-foreground);
+  transform: rotate(-45deg);
+  transition: transform 160ms var(--ease-enter);
+}
+.panel-disclosure[open] > summary::after {
+  transform: rotate(45deg);
+}
+@media (hover: hover) and (pointer: fine) {
+  .panel-disclosure > summary:hover {
+    background: var(--surface-subtle);
+  }
+}
+.panel-disclosure .panel-row-body > * {
+  min-width: 0;
+}
+.panel-setup-pending {
+  color: var(--warning, #b45309);
+}
+.panel-setup-ready {
+  color: var(--success, #15803d);
+}
 .panel-row-body {
   display: flex;
   flex-direction: column;
@@ -1058,11 +1092,18 @@ button.panel-row-head {
 }
 .new-bot-identity {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: 12px;
 }
+.new-bot-avatar-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
 .new-bot-identity .input {
-  flex: 1;
+  width: 100%;
 }
 .new-bot-dialog form > .button {
   align-self: flex-end;

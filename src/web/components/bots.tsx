@@ -730,25 +730,27 @@ export function NewBotDialog({ onCreated }: { onCreated(bot: Bot): void }) {
           }}
         >
           <div className="new-bot-identity">
-            <AvatarField
-              id={draftId}
-              name={name.trim() || 'A'}
-              avatar={avatar}
-              onPick={setAvatar}
-            />
-            {(!avatar || avatarCreature(avatar)) && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label="Draw a different creature"
-                title="Draw a different creature"
-                disabled={busy}
-                onClick={() => setAvatar(newCreatureAvatar())}
-              >
-                <RotateCw size={14} aria-hidden="true" />
-              </Button>
-            )}
+            <div className="new-bot-avatar-row">
+              <AvatarField
+                id={draftId}
+                name={name.trim() || 'A'}
+                avatar={avatar}
+                onPick={setAvatar}
+              />
+              {(!avatar || avatarCreature(avatar)) && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Draw a different creature"
+                  title="Draw a different creature"
+                  disabled={busy}
+                  onClick={() => setAvatar(newCreatureAvatar())}
+                >
+                  <RotateCw size={14} aria-hidden="true" />
+                </Button>
+              )}
+            </div>
             <Input
               autoFocus
               aria-label="Name"
@@ -1021,21 +1023,31 @@ export function BotPanel({
                   onDirtyChange={setAccessDirty}
                 />
               </div>
-              <details className="panel-row">
-                <summary>Policies</summary>
-                <Policies key={bot.id} botId={bot.id} onDirtyChange={setPolicyDirty} />
+              <details className="panel-row panel-disclosure">
+                <summary className="panel-row-head">
+                  <span>Policies</span>
+                </summary>
+                <div className="panel-row-body">
+                  <Policies key={bot.id} botId={bot.id} onDirtyChange={setPolicyDirty} />
+                </div>
               </details>
-              <details className="panel-row">
-                <summary>Decisions</summary>
-                <Decisions key={bot.id} botId={bot.id} onDirtyChange={setDecisionDirty} />
+              <details className="panel-row panel-disclosure">
+                <summary className="panel-row-head">
+                  <span>Decisions</span>
+                </summary>
+                <div className="panel-row-body">
+                  <Decisions key={bot.id} botId={bot.id} onDirtyChange={setDecisionDirty} />
+                </div>
               </details>
               <div className="panel-row">
-                <p>
-                  Setup status:{' '}
-                  {bot.setup?.status === 'complete'
-                    ? 'Ready — current setup accepted'
-                    : 'Needs setup — ordinary work is paused'}
-                </p>
+                <div className="panel-row-head panel-row-still">
+                  <span>Setup</span>
+                  <span
+                    className={`panel-row-value panel-setup-${bot.setup?.status === 'complete' ? 'ready' : 'pending'}`}
+                  >
+                    {bot.setup?.status === 'complete' ? 'Ready' : 'Needs setup · work paused'}
+                  </span>
+                </div>
               </div>
             </div>
           </>
