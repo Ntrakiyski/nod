@@ -1,7 +1,8 @@
 import { transaction, afterCommit } from './transaction.ts';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { lstat, mkdir, realpath, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
+import { threadIdentity } from '../ports/thread-identity.ts';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isEnterKey } from '../shared/browser-keys.ts';
@@ -1433,6 +1434,10 @@ async function initializeApplication(
         [ownerId],
       );
       if (thread.rows[0]) await workspace.retireBot?.(thread.rows[0].id, bot);
+    },
+    removeSessions: async (ids) => {
+      for (const id of ids)
+        await rm(join(dataRoot, 'sessions', threadIdentity(id)), { recursive: true, force: true });
     },
     ...(adapters.models
       ? { validateModel: (choice: ModelSelection) => adapters.models!.validateChoice(choice) }

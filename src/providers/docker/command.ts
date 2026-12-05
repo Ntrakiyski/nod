@@ -429,6 +429,16 @@ export async function retireWorkspaceBot(options: {
     throw new Error(
       `The bot's team note could not be removed: ${removed.stderr.toString().trim() || `exit code ${removed.exitCode}`}.`,
     );
+  const folder = await runSupervisedCommand({
+    args: ['/bin/rm', '-rf', '--', `/workspace/${threadIdentity(options.threadId)}/bots/${bot.id}`],
+    timeoutMs: 120_000,
+    maxBytes: 4096,
+    launch: launcher({ ...options, bot })('/var/tmp'),
+  });
+  if (folder.exitCode)
+    throw new Error(
+      `The bot's folder could not be removed: ${folder.stderr.toString().trim() || `exit code ${folder.exitCode}`}.`,
+    );
 }
 
 function runSupervisedCommand(options: {

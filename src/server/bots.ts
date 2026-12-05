@@ -9,6 +9,7 @@ import {
   botJobLimit,
   botName,
   botNameLimit,
+  type ArchivedBot,
   type Bot,
   avatarUpload,
   type BotStatus,
@@ -78,6 +79,206 @@ const line = (text: string, limit: number) => {
   return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat;
 };
 
+const ids = async (client: Queryable, sql: string, values: unknown[]) =>
+  (await client.query<{ id: string }>(sql, values)).rows.map((row) => row.id);
+
+async function exists(client: Queryable, table: string) {
+  return Boolean(
+    (await client.query<{ found: string | null }>('SELECT to_regclass($1) AS found', [table]))
+      .rows[0]?.found,
+  );
+}
+
+export async function purgeRows(client: PoolClient, ownerId: string, botId: string) {
+  const bot = (
+    await client.query<{ avatar: string }>(
+      'SELECT avatar FROM bots WHERE id=$1 AND owner_id=$2 FOR UPDATE',
+      [botId, ownerId],
+    )
+  ).rows[0];
+  if (!bot) return;
+  const turns = await ids(
+    client,
+    'SELECT id FROM turns WHERE owner_id=$1 AND (bot_id=$2 OR session_id=$2)',
+    [ownerId, botId],
+  );
+  const sessions = await ids(
+    client,
+    `SELECT DISTINCT session_id AS id FROM turns WHERE owner_id=$1 AND id=ANY($2::uuid[])
+       AND session_id NOT IN (SELECT id FROM threads WHERE owner_id=$1)`,
+    [ownerId, turns],
+  );
+  const messages = await ids(
+    client,
+    'SELECT id FROM messages WHERE owner_id=$1 AND (bot_id=$2 OR turn_id=ANY($3::uuid[]))',
+    [ownerId, botId, turns],
+  );
+  const tasks = await ids(
+    client,
+    `SELECT id FROM tasks WHERE owner_id=$1
+       AND (bot_id=$2 OR turn_id=ANY($3::uuid[]) OR session_id=ANY($4::uuid[]))`,
+    [ownerId, botId, turns, sessions],
+  );
+  const schedules = await ids(client, 'SELECT id FROM schedules WHERE owner_id=$1 AND bot_id=$2', [
+    ownerId,
+    botId,
+  ]);
+  const files = await ids(
+    client,
+    `SELECT DISTINCT a.id FROM artifacts a WHERE a.owner_id=$1 AND a.deleting_at IS NULL AND a.artifact_group_id IS NULL
+       AND (a.id::text=$4 OR EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.id=ANY($2::uuid[])
+         AND m.attachments @> jsonb_build_array(jsonb_build_object('id',a.id::text))))
+       AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.owner_id=$1 AND NOT o.id=ANY($2::uuid[])
+         AND o.attachments @> jsonb_build_array(jsonb_build_object('id',a.id::text)))
+       AND NOT EXISTS (SELECT 1 FROM bots b WHERE b.owner_id=$1 AND b.id<>$3 AND b.avatar='/api/artifacts/'||a.id::text)`,
+    [ownerId, messages, botId, avatarUpload(bot.avatar) ?? ''],
+  );
+  const unset = (column: string, list: string) =>
+    `${column}=CASE WHEN ${column}=ANY(${list}) THEN NULL ELSE ${column} END`;
+  const optional: Array<[string, string, unknown[]]> = [
+    [
+      'card_interactions',
+      `DELETE FROM card_interactions WHERE owner_id=$1 AND (turn_id=ANY($2::uuid[]) OR message_id=ANY($3::uuid[])
+         OR task_id=ANY($4::uuid[]) OR session_id=ANY($5::uuid[]))`,
+      [ownerId, turns, messages, tasks, sessions],
+    ],
+    [
+      'proactive_evidence',
+      'DELETE FROM proactive_evidence WHERE owner_id=$1 AND turn_id=ANY($2::uuid[])',
+      [ownerId, turns],
+    ],
+    [
+      'channel_outbox',
+      `DELETE FROM channel_outbox WHERE message_id=ANY($3::uuid[])
+         OR source_id IN (SELECT source_id FROM channel_inbox WHERE owner_id=$1 AND turn_id=ANY($2::uuid[]))`,
+      [ownerId, turns, messages],
+    ],
+    [
+      'channel_inbox',
+      'DELETE FROM channel_inbox WHERE owner_id=$1 AND turn_id=ANY($2::uuid[])',
+      [ownerId, turns],
+    ],
+    [
+      'schedule_runs',
+      'DELETE FROM schedule_runs WHERE owner_id=$1 AND (turn_id=ANY($2::uuid[]) OR schedule_id=ANY($3::uuid[]))',
+      [ownerId, turns, schedules],
+    ],
+    [
+      'vault_payments',
+      'DELETE FROM vault_payments WHERE owner_id=$1 AND turn_id=ANY($2::uuid[])',
+      [ownerId, turns],
+    ],
+    [
+      'vault_uses',
+      'DELETE FROM vault_uses WHERE owner_id=$1 AND (turn_id=ANY($2::uuid[]) OR root_turn_id=ANY($2::uuid[]))',
+      [ownerId, turns],
+    ],
+    [
+      'discovered_connection_proposals',
+      'DELETE FROM discovered_connection_proposals WHERE owner_id=$1 AND turn_id=ANY($2::uuid[])',
+      [ownerId, turns],
+    ],
+    [
+      'app_connections',
+      'UPDATE app_connections SET turn_id=NULL WHERE owner_id=$1 AND turn_id=ANY($2::uuid[])',
+      [ownerId, turns],
+    ],
+    [
+      'discovered_connections',
+      'UPDATE discovered_connections SET turn_id=NULL WHERE owner_id=$1 AND turn_id=ANY($2::uuid[])',
+      [ownerId, turns],
+    ],
+    [
+      'proactive_sources',
+      `UPDATE proactive_sources SET ${['scan_turn_id', 'claimed_turn', 'reads_turn'].map((column) => unset(column, '$2::uuid[]')).join(',')}
+       WHERE owner_id=$1 AND (scan_turn_id=ANY($2::uuid[]) OR claimed_turn=ANY($2::uuid[]) OR reads_turn=ANY($2::uuid[]))`,
+      [ownerId, turns],
+    ],
+    [
+      'proactive_issues',
+      'UPDATE proactive_issues SET claimed_turn=NULL WHERE owner_id=$1 AND claimed_turn=ANY($2::uuid[])',
+      [ownerId, turns],
+    ],
+    [
+      'audio_messages',
+      'DELETE FROM audio_messages WHERE owner_id=$1 AND message_id=ANY($2::uuid[])',
+      [ownerId, messages],
+    ],
+    [
+      'model_usage',
+      'UPDATE model_usage SET session_id=NULL WHERE owner_id=$1 AND session_id=ANY($2::uuid[])',
+      [ownerId, sessions],
+    ],
+  ];
+  for (const [table, sql, values] of optional)
+    if (await exists(client, table)) await client.query(sql, values);
+  await client.query(
+    'DELETE FROM approvals WHERE owner_id=$1 AND (turn_id=ANY($2::uuid[]) OR execution_turn_id=ANY($2::uuid[]))',
+    [ownerId, turns],
+  );
+  await client.query('DELETE FROM turn_events WHERE turn_id=ANY($1::uuid[])', [turns]);
+  await client.query(
+    'UPDATE turns SET task_id=NULL WHERE owner_id=$1 AND task_id=ANY($2::uuid[])',
+    [ownerId, tasks],
+  );
+  await client.query(
+    `UPDATE tasks SET ${['source_message_id', 'message_id', 'finish_message_id', 'continuation_message_id'].map((column) => unset(column, '$2::uuid[]')).join(',')}
+     WHERE owner_id=$1 AND NOT id=ANY($3::uuid[]) AND (source_message_id=ANY($2::uuid[]) OR message_id=ANY($2::uuid[])
+       OR finish_message_id=ANY($2::uuid[]) OR continuation_message_id=ANY($2::uuid[]))`,
+    [ownerId, messages, tasks],
+  );
+  await client.query(
+    'UPDATE tasks SET turn_id=NULL WHERE owner_id=$1 AND turn_id=ANY($2::uuid[]) AND NOT id=ANY($3::uuid[])',
+    [ownerId, turns, tasks],
+  );
+  await client.query('DELETE FROM tasks WHERE owner_id=$1 AND id=ANY($2::uuid[])', [
+    ownerId,
+    tasks,
+  ]);
+  await client.query(
+    'UPDATE messages SET reply_to_message_id=NULL WHERE owner_id=$1 AND reply_to_message_id=ANY($2::uuid[]) AND NOT id=ANY($2::uuid[])',
+    [ownerId, messages],
+  );
+  await client.query(
+    'UPDATE messages SET reply_to_message_id=NULL WHERE owner_id=$1 AND id=ANY($2::uuid[])',
+    [ownerId, messages],
+  );
+  await client.query('DELETE FROM messages WHERE owner_id=$1 AND id=ANY($2::uuid[])', [
+    ownerId,
+    messages,
+  ]);
+  await client.query(
+    'UPDATE turns SET parent_turn_id=NULL WHERE owner_id=$1 AND parent_turn_id=ANY($2::uuid[]) AND NOT id=ANY($2::uuid[])',
+    [ownerId, turns],
+  );
+  await client.query('DELETE FROM turns WHERE owner_id=$1 AND id=ANY($2::uuid[])', [
+    ownerId,
+    turns,
+  ]);
+  await client.query('DELETE FROM schedules WHERE owner_id=$1 AND id=ANY($2::uuid[])', [
+    ownerId,
+    schedules,
+  ]);
+  await client.query(
+    'UPDATE artifacts SET deleting_at=clock_timestamp(),thread_id=NULL WHERE owner_id=$1 AND id=ANY($2::uuid[])',
+    [ownerId, files],
+  );
+  if (await exists(client, 'policy_settings'))
+    await client.query(
+      `UPDATE policy_settings SET revision=revision+1,updated_at=now(),
+         rules=(SELECT COALESCE(jsonb_agg(rule ORDER BY position),'[]'::jsonb) FROM jsonb_array_elements(rules) WITH ORDINALITY AS r(rule,position)
+           WHERE rule->>'botId' IS DISTINCT FROM $2)
+       WHERE owner_id=$1 AND EXISTS (SELECT 1 FROM jsonb_array_elements(rules) r WHERE r->>'botId'=$2)`,
+      [ownerId, botId],
+    );
+  if (await exists(client, 'decision_settings'))
+    await client.query(
+      'UPDATE decision_settings SET revision=revision+1,bot_overrides=bot_overrides-$2::text WHERE owner_id=$1 AND bot_overrides ? $2',
+      [ownerId, botId],
+    );
+  await client.query('DELETE FROM bots WHERE id=$1 AND owner_id=$2', [botId, ownerId]);
+}
+
 export function createBots(options: {
   pool: Pool;
   ownerId: string;
@@ -87,6 +288,7 @@ export function createBots(options: {
   removeSchedule?: (id: string) => Promise<unknown>;
   removeMemory?: (id: string) => Promise<unknown>;
   retireWorkspace?: (bot: { id: string; uid: number }) => Promise<unknown>;
+  removeSessions?: (ids: string[]) => Promise<unknown>;
 }) {
   const { pool, ownerId } = options;
 
@@ -260,56 +462,135 @@ export function createBots(options: {
     );
   }
 
-  async function remove(client: PoolClient, threadId: string, id: string) {
+  async function archive(client: PoolClient, threadId: string, id: string) {
     const current = await client.query(
-      'SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL',
+      'SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL FOR UPDATE',
       [id, ownerId],
     );
-    if (!current.rowCount) throw failure('This bot was already removed.', 404);
+    if (!current.rowCount) throw failure('This bot is already archived or deleted.', 404);
+    const { browsers } = await cancelTurns(client, threadId, { botId: id });
+    const paused = await client.query<{ id: string }>(
+      'UPDATE schedules SET enabled=false,revision=revision+1 WHERE bot_id=$1 AND owner_id=$2 AND enabled RETURNING id',
+      [id, ownerId],
+    );
+    await client.query(
+      'UPDATE bots SET archived_at=now(),paused_schedules=$3::uuid[],updated_at=now() WHERE id=$1 AND owner_id=$2',
+      [id, ownerId, paused.rows.map((row) => row.id)],
+    );
+    afterCommit(client, () => {
+      for (const browser of browsers.filter((item) => item !== id))
+        void options
+          .clearBrowser?.(browser)
+          ?.catch((error) => logFailure('bot_archive_browser_failed', error));
+    });
+  }
+
+  async function restore(client: PoolClient, id: string, wanted?: string) {
+    const row = (
+      await client.query<{ name: string; paused_schedules: string[] }>(
+        `SELECT name,paused_schedules FROM bots
+         WHERE id=$1 AND owner_id=$2 AND archived_at IS NOT NULL AND deleting_at IS NULL FOR UPDATE`,
+        [id, ownerId],
+      )
+    ).rows[0];
+    if (!row) throw failure('This bot is not archived.', 404);
+    const name = await freeName(client, wanted ?? row.name, id);
+    await client.query(
+      "UPDATE bots SET archived_at=NULL,name=$3,paused_schedules='{}',updated_at=now() WHERE id=$1 AND owner_id=$2",
+      [id, ownerId, name],
+    );
+    return { pausedSchedules: row.paused_schedules.length };
+  }
+
+  async function archived(db: Queryable = pool): Promise<ArchivedBot[]> {
+    const { rows } = await db.query<{
+      id: string;
+      name: string;
+      job: string;
+      avatar: string;
+      archived_at: Date;
+      paused_schedules: string[];
+    }>(
+      `SELECT id,name,job,avatar,archived_at,paused_schedules FROM bots
+       WHERE owner_id=$1 AND archived_at IS NOT NULL AND deleting_at IS NULL ORDER BY archived_at DESC,id`,
+      [ownerId],
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      job: row.job,
+      avatar: row.avatar,
+      archivedAt: row.archived_at.toISOString(),
+      pausedSchedules: row.paused_schedules.length,
+    }));
+  }
+
+  async function markDeleted(client: PoolClient, threadId: string, id: string, confirm: string) {
+    const row = (
+      await client.query<{ name: string }>(
+        'SELECT name FROM bots WHERE id=$1 AND owner_id=$2 FOR UPDATE',
+        [id, ownerId],
+      )
+    ).rows[0];
+    if (!row) return false;
+    if (botName(confirm)?.toLowerCase() !== row.name.toLowerCase())
+      throw failure(`Type ${row.name} to delete this bot.`, 400, 'bot_name_mismatch');
     const { browsers } = await cancelTurns(client, threadId, { botId: id });
     await client.query(
-      'UPDATE bots SET archived_at=now(),updated_at=now() WHERE id=$1 AND owner_id=$2',
-      [id, ownerId],
-    );
-    await client.query(
-      "UPDATE tasks SET state='cancelled',closed_at=now(),updated_at=now() WHERE bot_id=$1 AND owner_id=$2 AND state='open'",
-      [id, ownerId],
-    );
-    await client.query(
-      'UPDATE schedules SET enabled=false,revision=revision+1 WHERE bot_id=$1 AND owner_id=$2',
+      `UPDATE bots SET deleting_at=COALESCE(deleting_at,now()),archived_at=COALESCE(archived_at,now()),updated_at=now()
+       WHERE id=$1 AND owner_id=$2`,
       [id, ownerId],
     );
     afterCommit(client, () => {
       for (const browser of browsers.filter((item) => item !== id))
         void options
           .clearBrowser?.(browser)
-          ?.catch((error) => logFailure('bot_retire_failed', error));
-      void retire().catch((error) => logFailure('bot_retire_failed', error));
+          ?.catch((error) => logFailure('bot_delete_failed', error));
     });
+    return true;
+  }
+
+  async function purge(id: string) {
+    const bot = (
+      await pool.query<{ uid: number }>(
+        'SELECT uid FROM bots WHERE id=$1 AND owner_id=$2 AND deleting_at IS NOT NULL',
+        [id, ownerId],
+      )
+    ).rows[0];
+    if (!bot) return;
+    const schedules = await pool.query<{ id: string }>(
+      'SELECT id FROM schedules WHERE owner_id=$1 AND bot_id=$2',
+      [ownerId, id],
+    );
+    for (const schedule of schedules.rows)
+      await options.removeSchedule?.(schedule.id)?.catch((error: { statusCode?: number }) => {
+        if (error?.statusCode !== 404) throw error;
+      });
+    const sessions = (
+      await pool.query<{ session_id: string }>(
+        `SELECT DISTINCT session_id FROM turns u WHERE u.owner_id=$1 AND (u.bot_id=$2 OR u.session_id=$2)
+           AND NOT EXISTS (SELECT 1 FROM threads th WHERE th.id=u.session_id)
+         UNION SELECT $2::uuid`,
+        [ownerId, id],
+      )
+    ).rows.map((row) => row.session_id);
+    await options.retireWorkspace?.({ id, uid: bot.uid });
+    for (const session of sessions) await options.clearBrowser?.(session);
+    await options.removeMemory?.(id);
+    await options.removeSessions?.(sessions);
+    await cancellationTransaction(async (client) => {
+      await lockThread(client, ownerId);
+      await purgeRows(client, ownerId, id);
+    }, pool);
   }
 
   async function retire() {
-    const { rows } = await pool.query<{ id: string; uid: number }>(
-      'SELECT id,uid FROM bots WHERE owner_id=$1 AND archived_at IS NOT NULL AND retired_at IS NULL',
+    const { rows } = await pool.query<{ id: string }>(
+      'SELECT id FROM bots WHERE owner_id=$1 AND deleting_at IS NOT NULL',
       [ownerId],
     );
     for (const bot of rows)
-      try {
-        const schedules = await pool.query<{ id: string }>(
-          'SELECT id FROM schedules WHERE owner_id=$1 AND bot_id=$2',
-          [ownerId, bot.id],
-        );
-        for (const schedule of schedules.rows) await options.removeSchedule?.(schedule.id);
-        await options.retireWorkspace?.(bot);
-        await options.clearBrowser?.(bot.id);
-        await options.removeMemory?.(bot.id);
-        await pool.query('UPDATE bots SET retired_at=now() WHERE id=$1 AND owner_id=$2', [
-          bot.id,
-          ownerId,
-        ]);
-      } catch (error) {
-        logFailure('bot_retire_failed', error);
-      }
+      await purge(bot.id).catch((error) => logFailure('bot_delete_failed', error));
   }
 
   function registerRoutes(app: FastifyInstance) {
@@ -386,18 +667,64 @@ export function createBots(options: {
       refresh();
       return get(pool, id);
     });
+    app.get('/api/bots/archived', () => archived());
+    app.post<{ Params: { id: string } }>('/api/bots/:id/archive', async (request) => {
+      const id = z.uuid().parse(request.params.id);
+      await archiveRoute(id);
+      return { ok: true };
+    });
+    app.post<{ Params: { id: string } }>('/api/bots/:id/restore', async (request) => {
+      const id = z.uuid().parse(request.params.id);
+      const { name } = z
+        .object({ name: z.string().optional() })
+        .strict()
+        .parse(request.body ?? {});
+      const result = await transaction(async (client) => {
+        await lockThread(client, ownerId);
+        return restore(client, id, name);
+      }, pool);
+      refresh();
+      return { bot: await get(pool, id), ...result };
+    });
     app.delete<{ Params: { id: string } }>('/api/bots/:id', async (request) => {
       const id = z.uuid().parse(request.params.id);
+      const { confirmName } = z
+        .object({ confirmName: z.string().optional() })
+        .strict()
+        .parse(request.body ?? {});
+      if (confirmName === undefined) {
+        await archiveRoute(id);
+        return { ok: true, archived: true };
+      }
       await cancellationTransaction(async (client) => {
         await client.query('SELECT 1 FROM schedules WHERE owner_id=$1 AND bot_id=$2 FOR UPDATE', [
           ownerId,
           id,
         ]);
-        await remove(client, (await lockThread(client, ownerId)).id, id);
+        await markDeleted(client, (await lockThread(client, ownerId)).id, id, confirmName);
       }, pool);
       refresh();
-      return { ok: true };
+      const complete = await purge(id).then(
+        () => true,
+        (error) => {
+          logFailure('bot_delete_failed', error);
+          return false;
+        },
+      );
+      refresh();
+      return { ok: true, complete };
     });
+  }
+
+  async function archiveRoute(id: string) {
+    await cancellationTransaction(async (client) => {
+      await client.query('SELECT 1 FROM schedules WHERE owner_id=$1 AND bot_id=$2 FOR UPDATE', [
+        ownerId,
+        id,
+      ]);
+      await archive(client, (await lockThread(client, ownerId)).id, id);
+    }, pool);
+    refresh();
   }
 
   async function work(db: Queryable = pool) {
@@ -425,5 +752,5 @@ export function createBots(options: {
     });
   }
 
-  return { list, get, create, update, work, retire, registerRoutes };
+  return { list, archived, get, create, update, work, retire, purge, registerRoutes };
 }

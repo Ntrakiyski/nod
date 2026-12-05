@@ -165,6 +165,9 @@ export async function initializeDatabase() {
     );
     ALTER TABLE bots ADD COLUMN IF NOT EXISTS objective text NOT NULL DEFAULT '';
     ALTER TABLE bots ADD COLUMN IF NOT EXISTS tool_access jsonb NOT NULL DEFAULT '{"mode":"all"}';
+    ALTER TABLE bots ADD COLUMN IF NOT EXISTS deleting_at timestamptz;
+    ALTER TABLE bots ADD COLUMN IF NOT EXISTS paused_schedules uuid[] NOT NULL DEFAULT '{}';
+    UPDATE bots SET deleting_at=retired_at WHERE retired_at IS NOT NULL AND deleting_at IS NULL;
     ${botConfigurationMigration};
     ${botExecutionScopeMigration};
     CREATE UNIQUE INDEX IF NOT EXISTS bots_name ON bots(owner_id,lower(name)) WHERE archived_at IS NULL;
