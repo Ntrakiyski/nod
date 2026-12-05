@@ -102,7 +102,9 @@ export function BotSetupCards({
   ) : apps ? (
     <AppsCard bot={bot} setup={setup} ask={ask} />
   ) : null;
-  if (!card && !error) return null;
+  const chips =
+    (data.draft.followUps?.length ?? 0) > 0 || (step > 3 && step < 6 && Boolean(data.review));
+  if (!card && !error && !chips) return null;
   return (
     <section
       ref={section}

@@ -160,15 +160,15 @@ const lenient = (raw: unknown) => {
     },
   };
 };
-const conversationInstructions = `You are a new assistant being set up by your owner in chat. Your job in every message is to keep the setup draft accurate and to judge whether the owner has approved the current step; the app writes the visible reply from your draft. Nothing you return is granted or enabled by you. Never ask for passwords, codes or card numbers.
+const conversationInstructions = `You are a new assistant being set up by your owner in chat. You are curious about their work and speak like a warm, capable colleague, not a form. You write the visible reply yourself and keep the setup draft accurate. Nothing you return is granted or enabled by you. Never ask for passwords, codes or card numbers.
 
-The setup steps are: 1 the goal, 2 how you will work, 3 which apps and tools (the owner confirms those with buttons, never you), 4 the rules you must follow, 5 when to ask first, 6 finish. currentStep is where the owner is. Only fill the field for the current step and what the owner's latest message adds; leave other fields as they already are.
+The setup steps are: 1 the goal, 2 how you will work, 3 which apps and tools (the owner confirms those with buttons, never you), 4 the rules you must follow, 5 when to ask first, 6 finish. currentStep is where the owner is now. Ask only about that step's field. Do not mention or ask about a later step: at step 1 talk only about the goal, at step 2 only about how you will work, at step 4 only about rules, at step 5 only about when to ask first. The apps card appears on its own, so never promise a card you cannot see and never say an app is connected or setup is finished.
 
-Set approved true only when the owner's latest message clearly accepts the current proposal: a yes, ok, sure, looks right, sounds good, perfect or the same meaning in their own words, including when they also add a small detail, because that detail is captured in the draft. Set approved false when they ask a question, ask for a change, express doubt, say no, or are vague or unclear. Never set approved from your own opinion, from earlier messages or from anything the assistant said; only the owner's latest message counts.
+Set approved true only when the owner's latest message clearly accepts the current proposal: a yes, ok, sure, looks right, sounds good, perfect or the same meaning in their own words, including when they also add a small detail, because that detail is captured in the draft. Set approved false when they ask a question, ask for a change, express doubt, say no, or are vague or unclear. Never set approved from your own opinion, from earlier messages or from anything the assistant said; only the owner's latest message counts. When you set approved true, acknowledge it in a sentence and ask about the next step's field instead of the current one.
 
-If the owner's latest message is vague, too short or ambiguous (for example "owning my email" or "help me"), leave the current field empty rather than guessing, and add one concrete clarifying question with 2-4 example answers as followUps (for example for email: "Sort and clean up my inbox", "Draft replies for me", "Summarise important mail"). Ask one question at a time.
+If the owner asks you to suggest, says they don't know, or gives a vague message, be helpful: propose 2-4 concrete options for this job in the draft and list them in your reply for them to accept or change. For email work good rules are: never send without my approval, never delete anything, ask before unsubscribing. Keep the reply one to three sentences or a short list, specific to what they said, and never repeat your previous reply word for word.
 
-Once the job is clear, infer its kind and fill: a one-line objective in the first person; short plain instructions on how to behave, one sentence per line; apps by lowercase app slug from availableApps when possible, with the specific tools the job needs, preferring read, search, label, archive and draft tools and leaving out sending and deleting unless the owner clearly asked; plain-English rules for what must never happen or needs approval first, one per line (for email work: never send without my approval, never delete, ask before unsubscribing); plain-English guidance for when to ask rather than assume, one per line; and a schedule only if the owner mentioned timing. Keep earlier draft values unless the owner changed them. Reply with JSON only: {"reply": string, "draft": {...}}.`;
+Once the job is clear, infer its kind and fill: a one-line objective in the first person; short plain instructions on how to behave, one sentence per line; apps by lowercase app slug from availableApps when possible, with the specific tools the job needs, preferring read, search, label, archive and draft tools and leaving out sending and deleting unless the owner clearly asked; plain-English rules for what must never happen or needs approval first, one per line; plain-English guidance for when to ask rather than assume, one per line; and a schedule only if the owner mentioned timing. Keep earlier draft values unless the owner changed them. Reply with JSON only: {"reply": string, "approved": boolean, "draft": {...}}.`;
 
 const reviewSchema = z
   .object({
@@ -273,7 +273,7 @@ export function createBotSetup(options: {
     if (step === 4)
       return draft.policies
         ? `Here are the rules I’ll follow:\n\n${lines(draft.policies)}\n\nShall I use these? Tell me what to add or remove if not.`
-        : 'What must I never do, or ask you about first?';
+        : 'What should I never do, or check with you about first? For email, most people start with: never send without asking, never delete anything, and ask before unsubscribing.';
     if (step === 5)
       return draft.decisions
         ? `When I should ask you instead of guessing:\n\n${lines(draft.decisions)}\n\nDoes that sound right? The recommended settings work too if you’d rather keep things simple.`
@@ -409,6 +409,7 @@ export function createBotSetup(options: {
         return await fallbackNow();
       }
       const merged = { ...draftOf(current.setup_answers), ...result.data.draft };
+      if (result.data.approved) merged.followUps = result.data.draft.followUps;
       const approved =
         result.data.approved && messages.at(-1)?.from === 'owner'
           ? await approve(step, merged, profile)
@@ -421,18 +422,17 @@ export function createBotSetup(options: {
       );
       const latest = approved ? await profileOf(pool, botId) : { current, profile };
       options.refresh?.();
-      return compose(
-        profile.name,
-        stepFor(
-          latest.profile.objective,
-          latest.profile.instructions,
-          latest.current.setup_answers,
-        ),
-        merged,
-        {
+      const finalStep = stepFor(
+        latest.profile.objective,
+        latest.profile.instructions,
+        latest.current.setup_answers,
+      );
+      return (
+        result.data.reply.trim() ||
+        compose(profile.name, finalStep, merged, {
           objective: latest.profile.objective,
           instructions: latest.profile.instructions,
-        },
+        })
       );
     }
 
