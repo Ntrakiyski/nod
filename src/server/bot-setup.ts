@@ -195,9 +195,10 @@ const approvalText = (value: string) => {
     .toLowerCase()
     .replaceAll('’', "'")
     .replace(/[!.,;:\s]+$/g, '');
-  if (!text || text.length > 60) return false;
-  if (/\b(no|not|but|except|instead|change|wait|hold|however|minus)\b/.test(text)) return false;
-  return /^(?:(?:looks|look) (?:right|good|great|fine)|(?:that|this|it|its|it's)(?:'s| is)? (?:right|good|great|fine|ok(?:ay)?)|ok(?:ay)?|yes|yeah|yep|sure|perfect|great|good|sounds good|i like it|approved?|go ahead|do it|use (?:these|them|those|the recommended|recommended|defaults))$/.test(
+  if (!text || text.length > 500) return false;
+  if (/\b(no|not|don't|dont|but|except|instead|change|cancel|wait|hold|however|minus)\b/.test(text))
+    return false;
+  return /^(?:(?:looks|look) (?:right|good|great|fine)|sounds (?:right|good|great|fine)|(?:that|this|it|its|it's)(?:'s| is)? (?:right|good|great|fine|ok(?:ay)?)|ok(?:ay)?|yes|yeah|yep|yup|sure|perfect|great|good|correct|approved?|go ahead|do it|use (?:these|them|those|the recommended|recommended|defaults))\b/.test(
     text,
   );
 };
@@ -378,19 +379,13 @@ export function createBotSetup(options: {
         from: message.role === 'user' ? 'owner' : 'assistant',
         text: message.text.slice(0, 2000),
       }));
-      const approved = await approve(
-        stepFor(profile.objective, profile.instructions, current.setup_answers),
-        current.setup_answers,
-        profile,
-        messages,
-      );
-      const latest = approved ? await profileOf(pool, botId) : { current, profile };
       const apps = (
         await pool.query<{ slug: string }>(
           'SELECT DISTINCT slug FROM app_connections WHERE owner_id=$1 AND account_active AND NOT revoked ORDER BY slug',
           [ownerId],
         )
       ).rows.map((row) => row.slug);
+      const step = stepFor(profile.objective, profile.instructions, current.setup_answers);
       turn.signal.throwIfAborted();
       const result = conversationSchema.safeParse(
         lenient(
@@ -399,17 +394,9 @@ export function createBotSetup(options: {
             conversationInstructions,
             {
               assistantName: profile.name,
-              currentStep: stepFor(
-                latest.profile.objective,
-                latest.profile.instructions,
-                latest.current.setup_answers,
-              ),
-              approvedThisTurn: approved ?? null,
-              saved: {
-                objective: latest.profile.objective,
-                instructions: latest.profile.instructions,
-              },
-              draft: draftOf(latest.current.setup_answers),
+              currentStep: step,
+              saved: { objective: profile.objective, instructions: profile.instructions },
+              draft: draftOf(current.setup_answers),
               availableApps: apps,
               messages,
             },
@@ -427,13 +414,15 @@ export function createBotSetup(options: {
         );
         return await fallbackNow();
       }
-      const merged = { ...draftOf(latest.current.setup_answers), ...result.data.draft };
+      const merged = { ...draftOf(current.setup_answers), ...result.data.draft };
+      const approved = await approve(step, merged, profile, messages);
       await fenced((client) =>
         client.query(
           "UPDATE bots SET setup_answers=setup_answers || jsonb_build_object('draft',$3::jsonb) WHERE id=$1 AND owner_id=$2 AND setup_status='pending'",
           [botId, ownerId, JSON.stringify(merged)],
         ),
       );
+      const latest = approved ? await profileOf(pool, botId) : { current, profile };
       options.refresh?.();
       return compose(
         profile.name,
@@ -452,13 +441,12 @@ export function createBotSetup(options: {
 
     async function approve(
       step: number,
-      answers: Record<string, unknown>,
+      draft: BotSetupDraft,
       saved: { objective: string; instructions: string },
       messages: Array<{ from: string; text: string }>,
     ) {
       const last = messages.filter((message) => message.from === 'owner').at(-1)?.text ?? '';
       if (!approvalText(last)) return undefined;
-      const draft = draftOf(answers);
       if (step === 1) {
         const value = (draft.objective || saved.objective).trim();
         if (!value) return undefined;

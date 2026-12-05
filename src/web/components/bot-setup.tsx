@@ -269,7 +269,16 @@ function AppsCard({
       const current = await api<BotSetupResponse>(`/api/bots/${bot.id}/setup`);
       await setup.review(current.revision, 'appsReviewed');
     });
-    if (done) ask(next.length ? 'I’ll use these apps.' : 'No apps — just chat with me.');
+    if (done) {
+      const summary = next
+        .map((grant) => {
+          const account = accounts.find((item) => item.connectionId === grant.connectionId);
+          const tools = (grant.tools ?? []).map(label);
+          return `${account?.name ?? 'App'} with ${tools.length ? tools.join(', ') : 'no tools'}`;
+        })
+        .join('; ');
+      ask(next.length ? `I’ll use ${summary}.` : 'No apps — just chat with me.');
+    }
   };
   return (
     <Card title="Apps I’ll use">
