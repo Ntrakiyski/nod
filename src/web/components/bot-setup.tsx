@@ -66,9 +66,18 @@ export function useBotSetup(bot: Bot, version: string) {
 
 export function BotSetupGreeting({ bot, question }: { bot: Bot; question?: string }) {
   return (
-    <div className="bot-empty-chat">
-      <BotAvatar id={bot.id} name={bot.name} avatar={bot.avatar} status={bot.status} size="lg" />
-      <p>{question ?? `Hi, I’m ${bot.name}.`}</p>
+    <div className="messages setup-greeting" aria-label="Conversation">
+      <article className="message message-assistant" aria-label={bot.name}>
+        <div className="message-content">
+          <div className="message-row">
+            <div className="message-bubble">
+              <div className="message-body">
+                <p>{question ?? `Hi, I’m ${bot.name}. What would you like me to do for you?`}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </article>
     </div>
   );
 }
@@ -102,13 +111,7 @@ export function BotSetupCards({
     );
   return (
     <section className="setup-chat" aria-label={`${bot.name} setup`} data-analytics-private>
-      <p className="setup-chat-progress" role="status">
-        Step {step} of {botSetupSteps.length} · {botSetupSteps[step - 1]}
-      </p>
-      {lastAssistant !== data.question && data.step > 1 && (
-        <p className="setup-chat-question">{data.question}</p>
-      )}
-      {card}
+      {(step > 1 || data.draft.objective) && card}
       {data.reason && step === 5 && <Notice kind="info">{data.reason}</Notice>}
       {error && <Notice>{error}</Notice>}
       <div className="setup-chat-chips">
@@ -145,9 +148,6 @@ export function BotSetupCards({
             Skip — use recommended settings
           </button>
         )}
-        <button type="button" className="setup-chip setup-chip-quiet" onClick={panel.toggle}>
-          Edit details
-        </button>
       </div>
     </section>
   );

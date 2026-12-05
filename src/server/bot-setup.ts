@@ -86,7 +86,79 @@ const conversationJsonSchema = {
     },
   },
 };
-const conversationInstructions = `You are a new assistant being set up by its owner in chat. You only draft suggestions; nothing you return is saved, granted or enabled until the owner taps confirm on a card. Never say a setting is saved, an app is connected or setup is finished. Never ask for passwords, codes or card numbers. From the owner's messages, infer the kind of job (for example inbox triage, scheduling, research) and update the draft: a one-line objective in the first person; short plain instructions on how to behave; apps by lowercase app slug from availableApps when possible, with the specific tools the job needs, preferring read, search, label, archive and draft tools and leaving out sending and deleting unless the owner clearly asked; plain-English rules for what must never happen or needs approval first (for email work include never send without approval, never delete, ask before unsubscribing); plain-English guidance for when to ask rather than assume; a schedule only if the owner mentioned timing; and at most two follow-up questions specific to the job with two to four short answer choices. Keep earlier draft values unless the owner changed them. The reply is one or two short friendly sentences in plain language: acknowledge what you understood, then ask only about what is still missing for the current step. Avoid technical words. Reply with JSON only.`;
+const clip = (value: unknown, limit: number) =>
+  typeof value === 'string' && value.trim() ? value.trim().slice(0, limit) : undefined;
+const lenient = (raw: unknown) => {
+  let value = raw;
+  if (typeof raw === 'string') {
+    try {
+      value = JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+    } catch {
+      return { draft: {}, reply: raw.slice(0, 1200) };
+    }
+  }
+  if (!value || typeof value !== 'object') return value;
+  const source = value as Record<string, unknown>;
+  const draft = (source.draft && typeof source.draft === 'object' ? source.draft : {}) as Record<
+    string,
+    unknown
+  >;
+  const list = (items: unknown) => (Array.isArray(items) ? items : []);
+  const scheduleText =
+    typeof draft.schedule === 'string'
+      ? clip(draft.schedule, 300)
+      : clip((draft.schedule as { text?: unknown } | undefined)?.text, 300);
+  const apps = list(draft.apps)
+    .map((item) => {
+      const app = item as { app?: unknown; tools?: unknown };
+      const name = clip(app?.app, 80);
+      return name
+        ? {
+            app: name,
+            tools: list(app.tools)
+              .map((tool) => clip(tool, 120))
+              .filter((tool): tool is string => Boolean(tool))
+              .slice(0, 30),
+          }
+        : undefined;
+    })
+    .filter(Boolean)
+    .slice(0, 10);
+  const followUps = list(draft.followUps)
+    .map((item) => {
+      const entry = item as { question?: unknown; choices?: unknown };
+      const question = clip(entry?.question, 200);
+      const choices = list(entry?.choices)
+        .map((choice) => clip(choice, 60))
+        .filter((choice): choice is string => Boolean(choice))
+        .slice(0, 4);
+      return question && choices.length >= 2 ? { question, choices } : undefined;
+    })
+    .filter(Boolean)
+    .slice(0, 2);
+  const text = (key: string, limit: number) => {
+    const found = clip(draft[key], limit);
+    return found ? { [key]: found } : {};
+  };
+  return {
+    reply: clip(source.reply, 1200) ?? '',
+    draft: {
+      ...text('job', 200),
+      ...text('objective', botObjectiveLimit),
+      ...text('instructions', botInstructionsLimit),
+      ...text('policies', 2000),
+      ...text('decisions', 2000),
+      ...(apps.length ? { apps } : {}),
+      ...(scheduleText ? { schedule: { text: scheduleText } } : {}),
+      ...(followUps.length ? { followUps } : {}),
+    },
+  };
+};
+const conversationInstructions = `You are a new assistant talking with your owner in chat for the first time, so they can set you up. Speak in the first person as yourself (use assistantName), warm, natural and brief, like a capable new colleague. You only draft suggestions; nothing you return is saved, granted or enabled until the owner confirms. Never say a setting is saved, an app is connected or setup is finished. Never ask for passwords, codes or card numbers.
+
+Conversation: messages holds the chat so far. Respond to the owner's latest message specifically; never repeat a previous reply word for word and never just re-ask your opening question. If the latest message is vague, too short or ambiguous (for example "owning my email" or "help me"), do not guess and do not fill the draft from it: say briefly what you understood, then ask one concrete clarifying question with 2-4 example answers as followUps (for example for email: "Sort and clean up my inbox", "Draft replies for me", "Summarise important mail"). Ask one question at a time.
+
+Once the job is clear, infer its kind and update the draft: a one-line objective in the first person; short plain instructions on how to behave; apps by lowercase app slug from availableApps when possible, with the specific tools the job needs, preferring read, search, label, archive and draft tools and leaving out sending and deleting unless the owner clearly asked; plain-English rules for what must never happen or needs approval first (for email work include never send without approval, never delete, ask before unsubscribing); plain-English guidance for when to ask rather than assume; a schedule only if the owner mentioned timing; and at most two follow-up questions specific to the job with two to four short answer choices. Keep earlier draft values unless the owner changed them. Then in the reply, play back what you will do in one sentence and ask the next thing still missing for currentStep (1 job and how to work, 2 apps, 3 rules, 4 when to ask you, 5 ready to finish), mentioning that they can confirm below. Avoid technical words. Reply with JSON only: {"reply": string, "draft": {...}}.`;
 
 const reviewSchema = z
   .object({
@@ -239,51 +311,76 @@ export function createBotSetup(options: {
       current.setup_answers,
     );
     if (!options.generate) return fallback;
-    const messages = (
-      await pool.query<{ role: string; text: string }>(
-        'SELECT role,text FROM (SELECT role,text,created_at FROM messages WHERE owner_id=$1 AND bot_id=$2 AND hidden_at IS NULL ORDER BY created_at DESC LIMIT 12) m ORDER BY created_at',
-        [ownerId, botId],
-      )
-    ).rows.map((message) => ({
-      from: message.role === 'user' ? 'owner' : 'assistant',
-      text: message.text.slice(0, 2000),
-    }));
-    const apps = (
-      await pool.query<{ slug: string }>(
-        'SELECT DISTINCT slug FROM app_connections WHERE owner_id=$1 AND account_active AND NOT revoked ORDER BY slug',
-        [ownerId],
-      )
-    ).rows.map((row) => row.slug);
-    turn.signal.throwIfAborted();
-    const result = conversationSchema.safeParse(
-      await options.generate(
-        turn.turnId,
-        conversationInstructions,
-        {
-          assistantName: profile.name,
-          currentStep: stepFor(profile.objective, profile.instructions, current.setup_answers),
-          saved: { objective: profile.objective, instructions: profile.instructions },
-          draft: draftOf(current.setup_answers),
-          availableApps: apps,
-          messages,
-        },
-        conversationJsonSchema,
-        turn.signal,
-      ),
-    );
-    if (!result.success) return fallback;
-    await withTurnLock(turn, (client) =>
-      client.query(
-        "UPDATE bots SET setup_answers=setup_answers || jsonb_build_object('draft',$3::jsonb) WHERE id=$1 AND owner_id=$2 AND setup_status='pending'",
-        [
-          botId,
-          ownerId,
-          JSON.stringify({ ...draftOf(current.setup_answers), ...result.data.draft }),
-        ],
-      ),
-    );
-    options.refresh?.();
-    return result.data.reply || fallback;
+    try {
+      return await reply();
+    } catch (error) {
+      if (turn.signal.aborted) throw error;
+      console.warn(
+        JSON.stringify({
+          event: 'bot_setup_reply_failed',
+          name: error instanceof Error ? error.name : 'Error',
+        }),
+      );
+      return fallback;
+    }
+    async function reply() {
+      const generate = options.generate!;
+      const messages = (
+        await pool.query<{ role: string; text: string }>(
+          'SELECT role,text FROM (SELECT role,text,created_at FROM messages WHERE owner_id=$1 AND bot_id=$2 AND hidden_at IS NULL ORDER BY created_at DESC LIMIT 12) m ORDER BY created_at',
+          [ownerId, botId],
+        )
+      ).rows.map((message) => ({
+        from: message.role === 'user' ? 'owner' : 'assistant',
+        text: message.text.slice(0, 2000),
+      }));
+      const apps = (
+        await pool.query<{ slug: string }>(
+          'SELECT DISTINCT slug FROM app_connections WHERE owner_id=$1 AND account_active AND NOT revoked ORDER BY slug',
+          [ownerId],
+        )
+      ).rows.map((row) => row.slug);
+      turn.signal.throwIfAborted();
+      const result = conversationSchema.safeParse(
+        lenient(
+          await generate(
+            turn.turnId,
+            conversationInstructions,
+            {
+              assistantName: profile.name,
+              currentStep: stepFor(profile.objective, profile.instructions, current.setup_answers),
+              saved: { objective: profile.objective, instructions: profile.instructions },
+              draft: draftOf(current.setup_answers),
+              availableApps: apps,
+              messages,
+            },
+            conversationJsonSchema,
+            turn.signal,
+          ),
+        ),
+      );
+      if (!result.success) {
+        console.warn(
+          JSON.stringify({
+            event: 'bot_setup_reply_invalid',
+            issues: result.error.issues.map((issue) => issue.path.join('.')).slice(0, 10),
+          }),
+        );
+        return fallback;
+      }
+      await withTurnLock(turn, (client) =>
+        client.query(
+          "UPDATE bots SET setup_answers=setup_answers || jsonb_build_object('draft',$3::jsonb) WHERE id=$1 AND owner_id=$2 AND setup_status='pending'",
+          [
+            botId,
+            ownerId,
+            JSON.stringify({ ...draftOf(current.setup_answers), ...result.data.draft }),
+          ],
+        ),
+      );
+      options.refresh?.();
+      return result.data.reply || fallback;
+    }
   }
 
   async function review(db: Pool | PoolClient, botId: string): Promise<BotSetupReview | null> {
