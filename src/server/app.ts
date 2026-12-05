@@ -100,7 +100,7 @@ const messageFields = `m.id,m.role,m.text,m.bot_id AS "botId",CASE WHEN m.role='
      AND NOT EXISTS (SELECT 1 FROM approvals a JOIN chain c ON c.id IN (a.turn_id,a.execution_turn_id)
        WHERE a.owner_id=u.owner_id AND a.status IN ('confirmed','executing','uncertain','completed'))
  )) AS "retryable",
- CASE WHEN m.role='assistant' THEN (SELECT json_build_object('id',a.id,'status',a.status,'action',a.action,'title',a.title,'decline',a.decline,'cardQuestion',a.card_question,'args',a.args,'failure',CASE WHEN a.status IN ('expired','uncertain') AND jsonb_typeof(a.result->'error')='string' THEN a.result->>'error' END,'active',u.status IN ('running','waiting'),'executionActive',e.status IN ('queued','running','waiting')) FROM approvals a
+  CASE WHEN m.role='assistant' THEN (SELECT json_build_object('id',a.id,'status',a.status,'action',a.action,'title',a.title,'decline',a.decline,'cardQuestion',a.card_question,'args',a.args,'email',a.details->'email','failure',CASE WHEN a.status IN ('expired','uncertain') AND jsonb_typeof(a.result->'error')='string' THEN a.result->>'error' END,'active',u.status IN ('running','waiting'),'executionActive',e.status IN ('queued','running','waiting')) FROM approvals a
    JOIN turns u ON u.id=a.turn_id AND u.owner_id=a.owner_id LEFT JOIN turns e ON e.id=a.execution_turn_id AND e.owner_id=a.owner_id
    WHERE a.confirmation_message_id=m.id AND a.owner_id=m.owner_id LIMIT 1) END AS "approval",
  CASE WHEN m.role='assistant' AND (m.answer_choices IS NOT NULL OR EXISTS (SELECT 1 FROM approvals a WHERE a.confirmation_message_id=m.id AND a.owner_id=m.owner_id))
@@ -142,6 +142,7 @@ type ApprovalRow = {
   title?: string | null;
   decline?: string | null;
   cardQuestion?: string | null;
+  email?: unknown;
   active: boolean;
   executionActive: boolean | null;
   failure?: string | null;
@@ -246,7 +247,7 @@ function messageView(row: MessageRow): Message {
             ...approvalTitle(approval.action),
             ...(approval.title ? { title: approval.title } : {}),
             ...(approval.decline ? { decline: approval.decline } : {}),
-            ...approvalContent(approval.action, approval.args),
+            ...approvalContent(approval.action, approval.args, approval.email ?? undefined),
             ...(approval.cardQuestion ? { cardQuestion: approval.cardQuestion } : {}),
           },
         }
@@ -990,6 +991,18 @@ export async function createApp(dependencies: AppDependencies = {}) {
   app.post('/api/messages', textMessageOptions, async (request) => {
     const arrival = stopSignal();
     const input = messageInput
+      .extend({ setupOnly: z.literal(true).optional() })
+      .refine(
+        (value) =>
+          !value.setupOnly ||
+          (Boolean(value.botId) &&
+            !value.attachmentIds.length &&
+            !value.replyToMessageId &&
+            !value.questionAnswer &&
+            !value.approvalAnswer &&
+            !value.cardChoice &&
+            !value.verificationRequestId),
+      )
       .refine((value) => value.text.length > 0 || value.attachmentIds.length > 0)
       .refine(
         (value) =>
@@ -1045,7 +1058,16 @@ export async function createApp(dependencies: AppDependencies = {}) {
       throw Object.assign(new Error('This verification request is no longer available.'), {
         statusCode: 409,
       });
-    if (!publicConfiguration().llmReady)
+    const setupMessage =
+      input.setupOnly &&
+      input.botId &&
+      (
+        await pool.query(
+          "SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL AND setup_status='pending'",
+          [input.botId, ownerId],
+        )
+      ).rowCount;
+    if (!publicConfiguration().llmReady && !setupMessage)
       throw Object.assign(
         new Error('Configure an agent provider before starting a conversation.'),
         { statusCode: 503 },
@@ -1068,6 +1090,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
         replyQuote: input.replyQuote,
         seenMessageId: input.seenMessageId,
         botId: input.botId,
+        setupOnly: input.setupOnly,
         threadId: input.threadId,
         chatClearedAt: input.chatClearedAt,
         clientMessageId,

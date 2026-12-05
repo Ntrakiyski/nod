@@ -22,6 +22,12 @@ These are existing checks, not new intent, priority, routing, screenshot, or tas
 
 ## Choose an evaluator
 
+The platform page and bot sidebar share the same editor. **Override off** restores the default at platform level or inherits the platform evaluator for a bot. The four safety checks still run. Changes remain drafts until you save; unavailable saved selections and conflicted drafts are retained instead of silently replaced.
+
+Plain-English generation is draft-only. A request for a hard action restriction produces a proposed [Policy](/trust/policies/#draft-from-plain-english), not a claim that choosing an evaluator enforces it. Generated evaluator changes may select only an available owned choice for one of the four existing purposes, or restore inheritance. They cannot replace the fixed checker rules with arbitrary prose or remove a safety check.
+
+Each clause shows its coverage and limitations before an explicit save. If a request mixes policy restrictions and evaluator changes, review them as separate proposals. Unavailable generation does not prevent manual evaluator selection or restoring the default.
+
 1. Connect the service or local model in **Settings → Models**.
 2. Open **Decisions** and choose a purpose.
 3. Keep the existing default, choose a connected text model and effort, or choose a supported native decision service.

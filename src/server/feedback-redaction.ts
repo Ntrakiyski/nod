@@ -23,7 +23,7 @@ const privateKeys =
 const locations =
   /^(?:url|uri|href|host|hostname|domain|endpoint|origin|website|path|filepath|filename|directory|cwd|homedir)$/i;
 const privateNames =
-  /password|passwd|passphrase|secret|credential|authorization|cookie|apikey|accesskey|privatekey|signingkey|verificationcode|cardnumber|token(?:value)?$|^(?:pwd|otp|otpcode|totp|cvv|cvc|pan|payload|claims|jwt)$/i;
+  /password|passwd|passphrase|secret|credential|authorization|cookie|apikey|accesskey|privatekey|signingkey|verificationcode|cardnumber|token(?:value)?$|^(?:pwd|otp|otpcode|totp|cvv|cvc|pan|payload|claims|jwt|email|reviewedemail|body|subject|attachments|sourcereferences|argumentsdigest|binding|contentbytes|ownerclauses|proposal|setupanswers)$/i;
 const claimKeys = /^(?:sub|sid|jti|nonce|aud)$/;
 const opening = /\{(?=\s*["}])|\[(?=\s*(?:[\[\]{"\d-]|true\b|false\b|null\b))/g;
 const appFile =

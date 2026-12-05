@@ -2,7 +2,6 @@ import { z } from 'zod';
 import { isMessageReaction } from './emoji.ts';
 import type { ModelSelection } from './models';
 
-export const botEmojis = ['🧾', '🔭', '🍳', '🗓️', '✈️', '🏡', '🎓', '💪', '🧩'] as const;
 export const botNameLimit = 24;
 export const botJobLimit = 80;
 export const botInstructionsLimit = 2000;
@@ -10,12 +9,18 @@ export const botObjectiveLimit = 2000;
 const uploaded =
   /^\/api\/artifacts\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
+const seeded = /^creature:([0-9a-z]{8})$/;
+
 export const botAvatarSchema = z.union([
   z.literal(''),
+  z.string().regex(seeded),
   z.string().refine(isMessageReaction, 'Choose one emoji.'),
   z.string().regex(uploaded),
 ]);
 export const avatarUpload = (avatar: string) => uploaded.exec(avatar)?.[1];
+export const avatarCreature = (avatar: string) => seeded.exec(avatar)?.[1];
+export const newCreatureAvatar = () =>
+  `creature:${Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) => (byte % 36).toString(36)).join('')}`;
 
 export type BotAvatar = z.infer<typeof botAvatarSchema>;
 export type BotStatus = 'idle' | 'working' | 'needs_you' | 'failed';
@@ -42,6 +47,12 @@ export const botToolAccessSchema = z.discriminatedUnion('mode', [
 
 export type BotToolAccess = z.infer<typeof botToolAccessSchema>;
 
+export interface BotSetup {
+  status: 'pending' | 'complete';
+  revision: number;
+  acceptedAt: string | null;
+}
+
 export interface Bot {
   id: string;
   name: string;
@@ -51,6 +62,7 @@ export interface Bot {
   avatar: BotAvatar;
   model: ModelSelection;
   toolAccess: BotToolAccess;
+  setup: BotSetup;
   createdAt: string;
   status: BotStatus;
   question: string | null;

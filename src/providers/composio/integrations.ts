@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { composioActivity } from './activity.ts';
 import { integrationServices, type IntegrationServiceInfo } from '../../shared/integrations.ts';
 import { shorten } from '../../shared/text.ts';
+import { outlookEmailAdapter, outlookEmailVersion } from '../../shared/email.ts';
 import { createComposioFiles } from './downloads.ts';
 import type { createComposioProxy } from './proxy.ts';
 import { readInboxSnippets, readInboxThreads, readSentEmails } from './sent-email.ts';
@@ -715,6 +716,72 @@ export function createComposioProvider(options: {
         )
           throw providerFailure(action, result as Record<string, unknown>);
         return files(result, signal ?? new AbortController().signal);
+      },
+      email: {
+        adapter: outlookEmailAdapter,
+        version: outlookEmailVersion,
+        async send(message, accountId, signal) {
+          signal?.throwIfAborted();
+          if (!selectedToolkits.includes('outlook'))
+            throw new IntegrationPermissionError('This session has no Outlook sending account.');
+          const response = await client.tools.proxyExecute(
+            {
+              connectedAccountId: accountId,
+              userId: options.proxy.userId,
+              endpoint: 'https://graph.microsoft.com/v1.0/me/sendMail',
+              method: 'POST',
+              parameters: [{ in: 'header', name: 'Content-Type', value: 'application/json' }],
+              body: {
+                message: {
+                  subject: message.subject,
+                  body: {
+                    contentType: message.format === 'html' ? 'HTML' : 'Text',
+                    content: message.body,
+                  },
+                  toRecipients: message.to.map((address) => ({ emailAddress: { address } })),
+                  ccRecipients: message.cc.map((address) => ({ emailAddress: { address } })),
+                  bccRecipients: message.bcc.map((address) => ({ emailAddress: { address } })),
+                  attachments: message.attachments.map((file) => ({
+                    '@odata.type': '#microsoft.graph.fileAttachment',
+                    name: file.name,
+                    contentType: file.mimeType,
+                    contentBytes: Buffer.from(file.bytes).toString('base64'),
+                  })),
+                },
+                saveToSentItems: message.saveToSentItems,
+              },
+            },
+            { signal },
+          );
+          signal?.throwIfAborted();
+          if (response.status !== 202)
+            throw Object.assign(
+              providerFailure('OUTLOOK_SEND_EMAIL', {
+                data: response.data,
+                error: `Microsoft Graph returned HTTP ${response.status}`,
+              }),
+              { status: response.status },
+            );
+          return { accepted: true, delivery: 'unconfirmed' };
+        },
+      },
+      async executeVersioned(action, args, version, accountId, signal) {
+        signal?.throwIfAborted();
+        const result = await client.tools.execute(
+          action,
+          {
+            version,
+            connectedAccountId: accountId,
+            userId: options.proxy.userId,
+            arguments: args,
+            allowTracing: false,
+          },
+          { signal },
+        );
+        signal?.throwIfAborted();
+        if (!result.successful || result.error != null)
+          throw providerFailure(action, result as Record<string, unknown>);
+        return { data: result.data, successful: true };
       },
       async upload(action, file, signal, accountId) {
         actionToolkit(action);

@@ -40,6 +40,7 @@ export function botActivity(activity: Activity[] | undefined, id: string) {
 }
 
 export function botLine(bot: Bot) {
+  if (bot.setup?.status === 'pending') return 'Needs setup — ordinary work paused';
   if (bot.status === 'needs_you' && bot.question) return `Needs you: ${plainText(bot.question)}`;
   const last = bot.lastMessage;
   if (!last) return bot.job || 'No messages yet';

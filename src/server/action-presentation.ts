@@ -2,6 +2,7 @@ import { parseFragment, type DefaultTreeAdapterMap } from 'parse5';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { shorten } from '../shared/text.ts';
+import { emailReviewFields, reviewedEmailSchema } from '../shared/email.ts';
 
 const apps: Record<string, string> = {
   GMAIL: 'Gmail',
@@ -359,7 +360,22 @@ function plainText(html: string) {
 export function approvalContent(
   action: string,
   args: unknown,
+  email?: unknown,
 ): { fields?: Array<{ label: string; value: string }>; body?: string; bodyCut?: true } {
+  if (action === 'OUTLOOK_SEND_EMAIL') {
+    const parsed = reviewedEmailSchema.safeParse(email);
+    return parsed.success
+      ? { fields: emailReviewFields(parsed.data), body: parsed.data.body }
+      : {
+          fields: [
+            {
+              label: 'Review unavailable',
+              value:
+                'This message has no complete literal email evidence. Ask for a fresh review; it cannot be sent from this approval.',
+            },
+          ],
+        };
+  }
   if (
     /^(NOD_|CONNECTED_|mcp__)/.test(action) ||
     !args ||

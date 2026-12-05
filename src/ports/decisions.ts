@@ -16,14 +16,20 @@ export type ModelReview = (
   signal?: AbortSignal,
   question?: DecisionQuestion,
   responseSchema?: Record<string, unknown>,
+  context?: DecisionContext,
 ) => Promise<unknown>;
+
+export type DecisionContext = { turnId: string } | { sessionId: string };
 
 export interface DecisionReview {
   review: ModelReview;
   decisions?: DecisionModel;
 }
 
-export type DecisionResolver = (purpose: DecisionPurpose) => Promise<DecisionReview | undefined>;
+export type DecisionResolver = (
+  purpose: DecisionPurpose,
+  context?: DecisionContext,
+) => Promise<DecisionReview | undefined>;
 
 export interface DecisionRequest {
   instructions: string;

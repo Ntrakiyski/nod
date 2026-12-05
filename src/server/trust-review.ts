@@ -25,7 +25,7 @@ export function createTrustReview(options: {
   decisions?: DecisionModel;
   resolve?: DecisionResolver;
 }): ModelReview {
-  return async (instructions, input, signal, question, responseSchema) => {
+  return async (instructions, input, signal, question, responseSchema, context) => {
     signal?.throwIfAborted();
     if (options.resolve) {
       const purpose =
@@ -34,11 +34,11 @@ export function createTrustReview(options: {
           : question && ['answer', 'retiredReply', 'repeatedAction'].includes(question.name)
             ? 'approval_reply'
             : 'trust';
-      const selected = await options.resolve(purpose);
+      const selected = await options.resolve(purpose, context);
       signal?.throwIfAborted();
       return createTrustReview(
         selected ?? { review: options.review, decisions: options.decisions },
-      )(instructions, input, signal, question, responseSchema);
+      )(instructions, input, signal, question, responseSchema, context);
     }
     const llmQuestion =
       question && question.name !== 'readOnly'
@@ -79,7 +79,7 @@ export function createTrustReview(options: {
           };
         }
       }
-      return options.review(instructions, input, signal, llmQuestion, responseSchema);
+      return options.review(instructions, input, signal, llmQuestion, responseSchema, context);
     }
     if (decisions.configured === false) return undefined;
     const said = (input as TrustWords).userMessages;

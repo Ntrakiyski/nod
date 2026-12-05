@@ -102,6 +102,12 @@ import {
 import { appSchemaFiles } from '../scripts/app-schemas.ts';
 import { Compile } from 'typebox/compile';
 import { createPolicies, PolicyError } from '../src/server/policies.ts';
+import {
+  outlookEmailAdapter,
+  outlookEmailTools,
+  outlookEmailVersion,
+  outlookToolkitVersion,
+} from '../src/shared/email.ts';
 
 test('app folders reject escaped paths, incomplete contracts, and unsupported server definitions', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'nod-app-profile-'));
@@ -2438,6 +2444,7 @@ test('managed integration requests bind SDK calls to a private persisted install
   t.after(() => rm(root, { recursive: true, force: true }));
   const calls: Array<{ path: string; body: Record<string, unknown>; key: string }> = [];
   let failExecution = false;
+  let graphRefusal = false;
   let uploadResponse = 'nod-file.synthetic-owned-capability';
   let uploadName = 'synthetic.bin';
   let uploadRefusal: { error: string; status: number } | undefined;
@@ -2516,6 +2523,14 @@ test('managed integration requests bind SDK calls to a private persisted install
       });
     }
     assert.equal(url.pathname.endsWith('/auth_configs'), false);
+    if (
+      url.pathname === '/v2/api/v3.1/tools/execute/proxy' &&
+      body.endpoint === 'https://graph.microsoft.com/v1.0/me/sendMail'
+    ) {
+      if (graphRefusal)
+        return Response.json({ error: 'Synthetic Graph proxy interruption' }, { status: 503 });
+      return Response.json({ status: 202, data: {}, headers: {} });
+    }
     if (url.pathname === '/v2/api/v3.1/tools/execute/proxy')
       return Response.json({ status: 200, data: { messages: [] }, headers: {} });
     if (url.pathname === '/v2/api/v3.1/tool_router/session') {
@@ -2910,6 +2925,74 @@ test('managed integration requests bind SDK calls to a private persisted install
       defaultHeaders: { authorization: 'Bearer synthetic-disallowed' },
     })
     .get('/v2/api/v3.1/toolkits?type=native');
+  const outlook = await provider.createSession('fixture-owner', {
+    outlook: ['synthetic-outlook-account'],
+  });
+  const literal = {
+    to: ['to@example.test'],
+    cc: ['cc@example.test'],
+    bcc: ['bcc@example.test'],
+    subject: 'Synthetic literal subject',
+    body: '<script>synthetic</script>\n' + 'Full private content '.repeat(300),
+    format: 'html' as const,
+    saveToSentItems: false,
+    attachments: [
+      {
+        name: 'synthetic.bin',
+        mimeType: 'application/octet-stream',
+        bytes: Uint8Array.from([0, 255, 254, 10, 65, 128]),
+      },
+    ],
+  };
+  const beforeSend = calls.length;
+  assert.deepEqual(await outlook.email!.send(literal, 'synthetic-outlook-account'), {
+    accepted: true,
+    delivery: 'unconfirmed',
+  });
+  assert.equal(calls.length, beforeSend + 1);
+  const sent = calls.at(-1)!;
+  assert.equal(sent.key, calls[0].key);
+  assert.deepEqual(sent.body, {
+    connected_account_id: 'synthetic-outlook-account',
+    user_id: expectedUser,
+    endpoint: 'https://graph.microsoft.com/v1.0/me/sendMail',
+    method: 'POST',
+    parameters: [{ type: 'header', name: 'Content-Type', value: 'application/json' }],
+    body: {
+      message: {
+        subject: literal.subject,
+        body: { contentType: 'HTML', content: literal.body },
+        toRecipients: [{ emailAddress: { address: 'to@example.test' } }],
+        ccRecipients: [{ emailAddress: { address: 'cc@example.test' } }],
+        bccRecipients: [{ emailAddress: { address: 'bcc@example.test' } }],
+        attachments: [
+          {
+            '@odata.type': '#microsoft.graph.fileAttachment',
+            name: 'synthetic.bin',
+            contentType: 'application/octet-stream',
+            contentBytes: 'AP/+CkGA',
+          },
+        ],
+      },
+      saveToSentItems: false,
+    },
+  });
+  graphRefusal = true;
+  const beforeGraphFailure = calls.length;
+  await assert.rejects(
+    outlook.email!.send(literal, 'synthetic-outlook-account'),
+    (error: unknown) => error instanceof APIError && error.status === 503,
+  );
+  assert.equal(calls.length, beforeGraphFailure + 1);
+  await assert.rejects(
+    outlook.email!.send(
+      literal,
+      'synthetic-outlook-account',
+      AbortSignal.abort(new Error('Synthetic Stop')),
+    ),
+    /Synthetic Stop/,
+  );
+  assert.equal(calls.length, beforeGraphFailure + 1);
   await chmod(root, 0o755);
   const existingRoot = createComposioProxy(options);
   await existingRoot.initialize();
@@ -5581,18 +5664,20 @@ test(
   'bot tool access fences managed calls, uploads, MCP and alternate paths using persisted turns',
   { skip: !process.env.TEST_DATABASE_URL },
   async (t) => {
+    let dispatchPolicies: Awaited<ReturnType<typeof createPolicies>> | undefined;
     const f = await appsFixture(
       t,
       {},
       { readWorkspaceFile: async () => Buffer.from('synthetic file') },
     );
     const ownerId = 'local-development';
-    await f.pool
-      .query(`CREATE TABLE bots(id uuid PRIMARY KEY,owner_id text,tool_access jsonb,archived_at timestamptz);
-      CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,bot_id uuid);`);
     const bot = randomUUID();
     const turn = await integrationTurn(f.pool, ownerId);
-    await f.pool.query('INSERT INTO bots VALUES($1,$2,$3,NULL)', [bot, ownerId, { mode: 'all' }]);
+    await f.pool.query('INSERT INTO bots(id,owner_id,tool_access) VALUES($1,$2,$3)', [
+      bot,
+      ownerId,
+      { mode: 'all' },
+    ]);
     await f.pool.query('UPDATE turns SET bot_id=$2 WHERE id=$1', [turn.turnId, bot]);
     const setPolicy = (policy: unknown) =>
       f.pool.query('UPDATE bots SET tool_access=$2 WHERE id=$1', [bot, policy]);
@@ -5688,6 +5773,9 @@ test(
     });
     const calls: string[] = [];
     const discovered = await createDiscoveredConnections(f.pool, {
+      policy: async (turn, action, args) => {
+        if (turn && dispatchPolicies) await dispatchPolicies.check(turn, action, args);
+      },
       ownerId,
       baseUrl: 'http://localhost:4310',
       grantVault,
@@ -5830,6 +5918,74 @@ test(
     );
     grantRead.mock.restore();
     assert.deepEqual(calls, ['read_records', 'future_tool']);
+    const managedCalls = f.executed.length;
+    await f.pool.query("UPDATE bots SET setup_status='pending',tool_access=$2 WHERE id=$1", [
+      bot,
+      { mode: 'all' },
+    ]);
+    await assert.rejects(
+      f.service.executeApproved(
+        ownerId,
+        'GMAIL_FETCH_EMAILS',
+        { connectionId: gmail.connectionId },
+        turn,
+      ),
+      /setup/,
+    );
+    await assert.rejects(
+      f.service.prepare(
+        ownerId,
+        'GMAIL_SEND_EMAIL',
+        { connectionId: gmail.connectionId, attachment: { workspaceFile: 'synthetic.txt' } },
+        turn,
+      ),
+      /setup/,
+    );
+    await assert.rejects(
+      discovered.execute(
+        'CONNECTED_MCP_CALL',
+        { connectionId, pathId, tool: 'read_records' },
+        turn,
+      ),
+      /setup/,
+    );
+    await assert.rejects(
+      discovered.execute(
+        'CONNECTED_HTTP',
+        { connectionId, pathId, method: 'GET', path: '/' },
+        turn,
+      ),
+      /setup|access path/,
+    );
+    assert.equal(f.executed.length, managedCalls);
+    assert.equal(uploads, 0);
+    assert.deepEqual(calls, ['read_records', 'future_tool']);
+    await f.pool.query("UPDATE bots SET setup_status='complete',tool_access=$2 WHERE id=$1", [
+      bot,
+      { mode: 'all' },
+    ]);
+    const protectedAccount = await f.connect('outlook');
+    dispatchPolicies = await createPolicies({ pool: f.pool, ownerId });
+    await dispatchPolicies.save({
+      revision: 0,
+      rules: [
+        {
+          id: randomUUID(),
+          name: 'Protected Outlook',
+          enabled: true,
+          effect: 'ask',
+          match: { action: '*', connectionId: protectedAccount.connectionId },
+          emailProtection: outlookEmailAdapter,
+        },
+      ],
+    });
+    for (const [action, args] of [
+      ['CONNECTED_MCP_CALL', { connectionId, pathId, tool: 'read_records' }],
+      ['CONNECTED_HTTP', { connectionId, pathId: http, method: 'GET', path: '/' }],
+      ['CONNECTED_CLI', { connectionId, pathId: cli, argv: ['list'] }],
+    ] as const)
+      await assert.rejects(discovered.execute(action, args, turn), /prohibited/);
+    assert.deepEqual(calls, ['read_records', 'future_tool']);
     await f.pool.query('UPDATE bots SET archived_at=now() WHERE id=$1', [bot]);
     await assert.rejects(
       discovered.execute(
@@ -5842,14 +5998,307 @@ test(
   },
 );
 
+test(
+  'reviewed Outlook literal sends bind full content and local attachments and refuse stale dispatch evidence',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    let file = Buffer.from('Synthetic private attachment bytes');
+    let policies: Awaited<ReturnType<typeof createPolicies>> | undefined;
+    const f = await appsFixture(
+      t,
+      {},
+      {
+        readWorkspaceFile: async () => file,
+        policy: async (turn, action, args, dispatch, confirmed) => {
+          if (turn && policies) {
+            if (dispatch) await policies.assertDispatch(turn, action, args, confirmed);
+            else await policies.check(turn, action, args);
+          }
+        },
+      },
+    );
+    const ownerId = 'local-development';
+    const turn = await integrationTurn(f.pool, ownerId);
+    const botId = randomUUID();
+    await f.pool.query('INSERT INTO bots(id,owner_id,tool_access) VALUES($1,$2,$3)', [
+      botId,
+      ownerId,
+      { mode: 'all' },
+    ]);
+    await f.pool.query('UPDATE turns SET bot_id=$2,session_id=$2 WHERE id=$1', [
+      turn.turnId,
+      botId,
+    ]);
+    const account = await f.connect('outlook');
+    await f.pool.query('UPDATE app_connections SET account_email=$2 WHERE id=$1', [
+      account.connectionId,
+      'sender@example.test',
+    ]);
+    const sent: Array<{
+      message: import('../src/ports/integrations.ts').LiteralEmail;
+      accountId: string;
+    }> = [];
+    f.session.email = {
+      adapter: outlookEmailAdapter,
+      version: outlookEmailVersion,
+      send: async (message, accountId) => {
+        sent.push({ message, accountId });
+        return { accepted: true, delivery: 'unconfirmed' };
+      },
+    };
+    const versioned: Array<{ action: string; version: string }> = [];
+    f.session.executeVersioned = async (action, _args, version) => {
+      versioned.push({ action, version });
+      return { ok: true };
+    };
+    f.session.upload = async () =>
+      assert.fail('Literal sending must not use remote attachment uploads.');
+    await f.pool.query(
+      'CREATE TABLE discovered_connections(id uuid PRIMARY KEY,owner_id text,paths jsonb)',
+    );
+    policies = await createPolicies({ pool: f.pool, ownerId });
+    const rule = {
+      id: randomUUID(),
+      name: 'Review every send',
+      enabled: true,
+      effect: 'ask' as const,
+      match: { action: '*', connectionId: account.connectionId },
+      emailProtection: outlookEmailAdapter,
+    };
+    await policies.save({ revision: 0, rules: [rule] });
+    const original = {
+      connectionId: account.connectionId,
+      to_recipients: ['to@example.test'],
+      cc_recipients: ['cc@example.test'],
+      bcc_recipients: ['bcc@example.test'],
+      subject: 'Synthetic literal message',
+      body:
+        '<img src="https://example.test/no-fetch" onerror="synthetic()">\n' +
+        'Full private body '.repeat(350),
+      is_html: true,
+      attachment: { workspaceFile: 'synthetic.txt', name: 'synthetic.txt', mimeType: 'text/plain' },
+    };
+    const prepared = await f.service.prepare(
+      ownerId,
+      'OUTLOOK_SEND_EMAIL',
+      original,
+      turn,
+      undefined,
+      true,
+    );
+    const review = await f.service.emailProposal(prepared, turn);
+    assert.equal(review.account.identity, 'sender@example.test');
+    assert.deepEqual(review.to, original.to_recipients);
+    assert.deepEqual(review.cc, original.cc_recipients);
+    assert.deepEqual(review.bcc, original.bcc_recipients);
+    assert.equal(review.body, original.body);
+    assert.deepEqual(review.attachments, [
+      {
+        name: 'synthetic.txt',
+        mimeType: 'text/plain',
+        size: file.length,
+        sha256: createHash('sha256').update(file).digest('hex'),
+      },
+    ]);
+    assert.deepEqual(review.sourceReferences, []);
+    const run = (
+      args = prepared,
+      evidence: unknown = review,
+      beforeDispatch?: () => Promise<void>,
+    ) =>
+      f.service.executeApproved(
+        ownerId,
+        'OUTLOOK_SEND_EMAIL',
+        args,
+        turn,
+        undefined,
+        review.account.binding,
+        beforeDispatch,
+        true,
+        evidence,
+      );
+    await assert.rejects(
+      f.service.executeApproved(ownerId, 'OUTLOOK_SEND_EMAIL', prepared, turn),
+      /requires confirmation/,
+    );
+    for (const update of [
+      { to_recipients: [] },
+      { to_recipients: ['changed@example.test'] },
+      { cc_recipients: [] },
+      { bcc_recipients: [] },
+      { subject: 'Changed' },
+      { body: 'Changed' },
+      { is_html: false },
+      { user_id: 'other@example.test' },
+      { message_id: 'mutable-draft' },
+      { attachment: { workspaceFile: 'synthetic.txt', mimeType: 'text/plain' } },
+      { attachment: { ...(prepared.attachment as object), sha256: '0'.repeat(64) } },
+      { attachment: { s3key: 'synthetic-remote', name: 'synthetic.txt', mimetype: 'text/plain' } },
+    ]) {
+      await assert.rejects(run({ ...prepared, ...update }));
+      assert.equal(sent.length, 0);
+    }
+    for (const evidence of [
+      undefined,
+      { ...review, toolVersion: 'future' },
+      { ...review, schemaDigest: '0'.repeat(64) },
+      { ...review, sourceReferences: ['mutable-id'] },
+      { ...review, account: { ...review.account, identity: 'other@example.test' } },
+    ]) {
+      await assert.rejects(
+        f.service.executeApproved(
+          ownerId,
+          'OUTLOOK_SEND_EMAIL',
+          prepared,
+          turn,
+          undefined,
+          review.account.binding,
+          undefined,
+          true,
+          evidence,
+        ),
+      );
+      assert.equal(sent.length, 0);
+    }
+    f.session.email.version = 'future-version';
+    await assert.rejects(run(), /contract/);
+    f.session.email.version = outlookEmailVersion;
+    file = Buffer.from('Changed private attachment bytes');
+    await assert.rejects(run(), /changed/);
+    file = Buffer.from('Synthetic private attachment bytes');
+    for (const action of [
+      'OUTLOOK_SEND_DRAFT',
+      'OUTLOOK_REPLY_EMAIL',
+      'OUTLOOK_REPLY_ALL',
+      'OUTLOOK_FORWARD_MESSAGE',
+      'OUTLOOK_DELETE_MESSAGE',
+      'OUTLOOK_FUTURE_EMAIL',
+    ]) {
+      await assert.rejects(
+        f.service.executeApproved(
+          ownerId,
+          action,
+          { connectionId: account.connectionId, message_id: 'mutable-id' },
+          turn,
+          undefined,
+          undefined,
+          undefined,
+          true,
+        ),
+        /prohibited/,
+      );
+    }
+    for (const action of [
+      'NOD_browser',
+      'NOD_sign_in',
+      'NOD_vault_allow',
+      'NOD_payment',
+      'COMPUTER_PRESS',
+      'CONNECTED_HTTP',
+      'CONNECTED_MCP_CALL',
+      'CONNECTED_CLI',
+    ])
+      await assert.rejects(
+        policies.assertDispatch(turn, action, { connectionId: randomUUID() }, true),
+        /prohibited/,
+      );
+    for (const action of outlookEmailTools.filter((action) => action !== 'OUTLOOK_SEND_EMAIL'))
+      await f.service.executeApproved(
+        ownerId,
+        action,
+        { connectionId: account.connectionId },
+        turn,
+      );
+    assert.deepEqual(
+      versioned,
+      outlookEmailTools
+        .filter((action) => action !== 'OUTLOOK_SEND_EMAIL')
+        .map((action) => ({ action, version: outlookToolkitVersion })),
+    );
+    assert.equal(f.executed.length, 0);
+    await assert.rejects(
+      run(prepared, review, async () => {
+        await policies!.save({
+          revision: (await policies!.read()).revision,
+          rules: [
+            rule,
+            {
+              id: randomUUID(),
+              name: 'Deny now',
+              enabled: true,
+              effect: 'deny',
+              match: { action: 'OUTLOOK_SEND_EMAIL' },
+            },
+          ],
+        });
+      }),
+      /prohibited/,
+    );
+    await policies.save({ revision: (await policies.read()).revision, rules: [rule] });
+    await assert.rejects(
+      run(prepared, review, async () => {
+        await f.pool.query('UPDATE bots SET tool_access=$2 WHERE id=$1', [
+          botId,
+          { mode: 'selected', grants: [] },
+        ]);
+      }),
+      /cannot use/,
+    );
+    await f.pool.query('UPDATE bots SET tool_access=$2 WHERE id=$1', [botId, { mode: 'all' }]);
+    await assert.rejects(
+      run(prepared, review, async () => {
+        await f.pool.query(
+          "UPDATE bots SET setup_status='pending',config_revision=config_revision+1 WHERE id=$1",
+          [botId],
+        );
+      }),
+      /setup/,
+    );
+    await f.pool.query("UPDATE bots SET setup_status='complete',config_revision=0 WHERE id=$1", [
+      botId,
+    ]);
+    await assert.rejects(
+      run(prepared, review, async () => {
+        await f.pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [turn.turnId]);
+      }),
+      /stopped/,
+    );
+    await f.pool.query("UPDATE turns SET status='running' WHERE id=$1", [turn.turnId]);
+    await assert.rejects(
+      run(prepared, review, async () => {
+        await f.pool.query(
+          "UPDATE app_connections SET account_email='changed@example.test',account_id='changed-account' WHERE id=$1",
+          [account.connectionId],
+        );
+      }),
+      /account changed|account.*unavailable/,
+    );
+    await f.pool.query('UPDATE app_connections SET account_email=$2,account_id=$3 WHERE id=$1', [
+      account.connectionId,
+      'sender@example.test',
+      account.accountId,
+    ]);
+    assert.equal(sent.length, 0);
+    assert.deepEqual(await run(), { accepted: true, delivery: 'unconfirmed' });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].accountId, account.accountId);
+    assert.equal(sent[0].message.body, original.body);
+    assert.deepEqual(sent[0].message.attachments[0].bytes, file);
+  },
+);
+
 async function integrationTurn(
   pool: pg.Pool,
   ownerId: string,
   ref = { threadId: randomUUID(), turnId: randomUUID() },
 ) {
-  await pool.query(`CREATE TABLE IF NOT EXISTS bots(id uuid PRIMARY KEY,owner_id text,tool_access jsonb,archived_at timestamptz);
-    CREATE TABLE IF NOT EXISTS turns(id uuid PRIMARY KEY,owner_id text,bot_id uuid);`);
-  await pool.query('INSERT INTO turns(id,owner_id) VALUES($1,$2)', [ref.turnId, ownerId]);
+  await pool.query(`CREATE TABLE IF NOT EXISTS bots(id uuid PRIMARY KEY,owner_id text,tool_access jsonb,archived_at timestamptz,setup_status text DEFAULT 'complete',config_revision integer DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS turns(id uuid PRIMARY KEY,owner_id text,bot_id uuid,source text DEFAULT 'user',background boolean DEFAULT false,session_id uuid,bot_config_revision integer DEFAULT 0,bot_setup_pending boolean DEFAULT false,thread_id uuid,status text DEFAULT 'running',lease_expires_at timestamptz DEFAULT now()+interval '10 minutes');`);
+  await pool.query('INSERT INTO turns(id,owner_id,thread_id) VALUES($1,$2,$3)', [
+    ref.turnId,
+    ownerId,
+    ref.threadId,
+  ]);
   return ref;
 }
 

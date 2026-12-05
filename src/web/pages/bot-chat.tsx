@@ -5,6 +5,7 @@ import { Button, Notice } from '../components/ui';
 import { ChatTop, BotEmpty } from '../components/bots';
 import { ChatBot, type Bot } from '../lib/bots';
 import { Chat } from './chat';
+import { BotSetup } from '../components/bot-setup';
 
 export function BotChat({
   bot,
@@ -102,6 +103,9 @@ export function BotChat({
   return (
     <div className="bot-chat-route chat-surface">
       <ChatTop bot={bot} toolsRef={setTools} />
+      {bot.setup?.status === 'pending' && (
+        <BotSetup key={bot.id} bot={bot} refresh={refresh} messages={page?.messages} />
+      )}
       {!page && failure && (
         <div className="initial-loading">
           <Notice>{failure}</Notice>
@@ -110,7 +114,7 @@ export function BotChat({
           </Button>
         </div>
       )}
-      {page && (
+      {page && bot.setup?.status !== 'pending' && (
         <ChatBot.Provider value={bot.id}>
           <Chat
             key={bot.id}

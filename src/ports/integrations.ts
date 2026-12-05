@@ -48,11 +48,33 @@ export interface IntegrationAuthorization {
   url: string;
   verificationSecret?: string;
 }
+export interface LiteralEmail {
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  format: 'text' | 'html';
+  saveToSentItems: boolean;
+  attachments: IntegrationFile[];
+}
 export interface IntegrationSession {
   id: string;
   authorize(service: IntegrationService, callbackUrl: string): Promise<IntegrationAuthorization>;
   search(query: string, signal?: AbortSignal): Promise<IntegrationSearch>;
   offers?(action: string, signal?: AbortSignal): Promise<boolean>;
+  email?: {
+    adapter: string;
+    version: string;
+    send(message: LiteralEmail, accountId: string, signal?: AbortSignal): Promise<unknown>;
+  };
+  executeVersioned?(
+    action: string,
+    args: Record<string, unknown>,
+    version: string,
+    accountId: string,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
   execute(
     action: string,
     args: Record<string, unknown>,

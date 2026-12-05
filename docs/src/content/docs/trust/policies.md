@@ -23,6 +23,18 @@ Your approval satisfies **Ask every time** for that saved action only. It never 
 
 ## Add a policy
 
+### Draft from plain English
+
+The platform Policies page and each bot’s sidebar use the same proposal editor. Bot proposals change only that bot’s additional policies; inherited platform restrictions appear separately and cannot be disabled there. Use the manual **Draft reviewed Outlook preset** control when you do not want generation. Choose an existing account, review the draft, then select **Save policies**. No app access is granted by adding the preset.
+
+Generation uses the owner-requested setup text and minimum technical metadata from existing accounts and evaluator choices. It makes no mailbox read, app action or evaluator sample request. Each clause receives an exact interpretation marked **enforced**, **judgment-dependent** or **unsupported**. Enforced describes the proposed setting, not a guarantee that it is already saved.
+
+The supported mappings are conservative: the reviewed Outlook preset, asking for all covered actions, or denying all covered actions. Other requirements need manual controls or clarification. Tone and commercial promises remain judgment-dependent. Unsupported requirements and contradictions block saving; they are never labeled as protection. A missing Outlook account stays missing—generation does not connect one.
+
+Nothing changes until you save the exact reviewed proposal. A change to its scope, settings, account or model catalog invalidates that review. Drafts expire after 30 minutes or a runtime restart. Failed or interrupted saves are not retried from the same proposal. Manual controls remain available when the generation model is unavailable. Generation can incur normal model charges, recorded in **Usage**.
+
+### Manual controls
+
 1. Select **Add policy** or a structural template.
 2. Name the policy and choose its effect.
 3. Choose all work or one bot as its scope.
@@ -43,6 +55,18 @@ Use the preview panel with an action identifier and synthetic values. It evaluat
 The preview shows only which structured policies match. **Normal Trust** does not mean the action is authorized, available, or safe. The real action still needs its usual owner scope, tool access, Trust or exact approval, and execution fences.
 
 ## Know the boundary
+
+### Reviewed Outlook messages
+
+The protected Outlook preset is **Prepare replies; I approve every send**. It permits a finite set of version-bound message reads and draft creation tools. It requires approval for the supported literal send. Unknown operations, forwarding, deletion, mailbox settings, threaded reply sends and sending a remote draft by ID remain unavailable under this preset.
+
+Before approval, Nod shows the sending account, every To/Cc/Bcc recipient, the full subject and body, body format, Sent Items choice and each attachment's name, type, size and SHA-256. HTML is shown as source text, never inserted into the app as active content. A message that cannot be shown completely is refused rather than approved from a partial preview.
+
+The supported send creates a new literal message through Microsoft Graph v1.0 using the connected Outlook account. It can include one local attachment up to 2 MiB. It is not a threaded reply and does not silently send an existing draft. Nod compares the reviewed content and account again, rereads the attachment and rechecks current restrictions immediately before dispatch. Changed evidence requires a fresh review. Graph acceptance does not confirm final delivery; an interrupted send is uncertain and is not retried.
+
+The preset also denies browser, computer and raw connected HTTP, MCP and CLI routes in its scope, including routes using another saved connection. Those routes cannot inherit the reviewed-email guarantee. It is not a network firewall: public-network access from workspace commands remains a separate boundary. Tone, commercial promises and semantic confidentiality are not deterministic email restrictions.
+
+Other email providers and mutable draft-by-ID sends do not gain these guarantees. A fresh read of a remote draft cannot freeze it until the send.
 
 Policies match methods, not outcomes. Blocking one email tool does not prevent sending through another tool, a browser, or a desktop app. Restrict those methods too when needed.
 

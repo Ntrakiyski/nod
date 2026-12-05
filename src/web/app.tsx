@@ -455,7 +455,7 @@ function Workspace({
           </TaskBrowserArea>
         </div>
       </PanelProvider>
-      <NewBotDialog bots={bots} onCreated={(bot) => navigate(botPath(bot.id))} />
+      <NewBotDialog onCreated={(bot) => navigate(botPath(bot.id))} />
       <Toasts />
     </div>
   );

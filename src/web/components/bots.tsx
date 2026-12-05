@@ -13,22 +13,34 @@ import {
 import { createPortal } from 'react-dom';
 import type { Activity } from '../../shared/contracts';
 import {
+  avatarCreature,
   botInstructionsLimit,
-  botEmojis,
   botNameLimit,
   botObjectiveLimit,
+  newCreatureAvatar,
 } from '../../shared/bots';
 import { api, errorMessage } from '../lib/api';
 import { botActivity, botLine, botPath, type Bot } from '../lib/bots';
-import { Ellipsis, FileArchive, Plus, Settings, X } from './icons';
+import { Ellipsis, FileArchive, Plus, RotateCw, Settings, X } from './icons';
 import { ActionMenu, ActionMenuItem } from './action-menu';
 import { NodModelName, BotModel } from './model-choices';
-import { NodAvatar, BotAvatar } from './bot-avatar';
+import { NodAvatar, BotAvatar, Creature } from './bot-avatar';
 import { LiveLine } from './live-line';
-import { sidebarItems } from '../lib/navigation';
-import { Button, Dialog, DialogContent, DialogTitle, Input, Loading, Notice } from './ui';
+import { sidebarItems, guardNavigation } from '../lib/navigation';
+import {
+  Button,
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  DialogDescription,
+  Input,
+  Loading,
+  Notice,
+} from './ui';
 import { EmojiCatalog } from './emoji-picker';
 import { BotToolAccessSettings } from './bot-tool-access';
+import { Policies } from '../pages/policies';
+import { Decisions } from '../pages/decisions';
 
 function plain(event: MouseEvent) {
   return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0);
@@ -346,7 +358,7 @@ export function BotNav({
                     openMenu(bot, { x: box.left + 24, y: box.bottom });
                   }}
                 >
-                  <BotAvatar name={bot.name} avatar={bot.avatar} />
+                  <BotAvatar id={bot.id} name={bot.name} avatar={bot.avatar} status={bot.status} />
                   <span className="bot-meta">
                     <span className="bot-name">{bot.name}</span>
                     <span className={`bot-sub${isUnread ? ' bot-sub-unread' : ''}`}>
@@ -426,7 +438,13 @@ export function ChatTop({
           onClick={panel.toggle}
         >
           {bot ? (
-            <BotAvatar name={bot.name} avatar={bot.avatar} size="sm" />
+            <BotAvatar
+              id={bot.id}
+              name={bot.name}
+              avatar={bot.avatar}
+              status={bot.status}
+              size="sm"
+            />
           ) : (
             <NodAvatar size="sm" />
           )}
@@ -485,13 +503,21 @@ function resizedImage(file: File) {
 }
 
 function AvatarMenu({
+  id,
+  avatar,
   onPick,
   onClose,
 }: {
+  id: string;
+  avatar: string;
   onPick(next: string): Promise<unknown> | void;
   onClose(): void;
 }) {
-  const [tab, setTab] = useState<'emoji' | 'upload'>('emoji');
+  const own = !avatar || avatarCreature(avatar) ? avatar : '';
+  const [tab, setTab] = useState<'creature' | 'emoji' | 'upload'>(
+    avatar === own ? 'creature' : 'emoji',
+  );
+  const [draft, setDraft] = useState(own);
   const [busy, setBusy] = useState(false);
   const save = (next: string | Promise<string>, done?: string) => {
     setBusy(true);
@@ -509,6 +535,7 @@ function AvatarMenu({
       <div className="avatar-tabs" role="tablist">
         {(
           [
+            ['creature', 'Creature'],
             ['emoji', 'Emoji'],
             ['upload', 'Upload'],
           ] as const
@@ -524,7 +551,36 @@ function AvatarMenu({
           </button>
         ))}
       </div>
-      {tab === 'emoji' ? (
+      {tab === 'creature' ? (
+        <div className="avatar-creature">
+          <span className="av av-lg av-generated" aria-hidden="true">
+            <Creature seed={avatarCreature(draft) ?? id} />
+          </span>
+          <div className="avatar-creature-actions">
+            <Button
+              variant="secondary"
+              size="icon"
+              aria-label="Draw a different creature"
+              title="Draw a different creature"
+              disabled={busy}
+              onClick={() => setDraft(newCreatureAvatar())}
+            >
+              <RotateCw size={14} aria-hidden="true" />
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busy || draft === avatar}
+              onClick={() => save(draft)}
+            >
+              {draft === avatar ? 'In use' : 'Use creature'}
+            </Button>
+          </div>
+          <span className="avatar-hint">
+            Drawn from this bot, and it shows what the bot is doing.
+          </span>
+        </div>
+      ) : tab === 'emoji' ? (
         <div className="avatar-catalog">
           <Suspense fallback={<Loading />}>
             <EmojiCatalog
@@ -562,12 +618,16 @@ function AvatarMenu({
 }
 
 function AvatarField({
+  id,
   name,
   avatar,
+  status,
   onPick,
 }: {
+  id: string;
   name: string;
   avatar: string;
+  status?: Bot['status'];
   onPick(next: string): Promise<unknown> | void;
 }) {
   const [open, setOpen] = useState(false);
@@ -605,27 +665,25 @@ function AvatarField({
         aria-label="Change avatar"
         onClick={() => setOpen((value) => !value)}
       >
-        <BotAvatar name={name} avatar={avatar} size="lg" />
+        <BotAvatar id={id} name={name} avatar={avatar} status={status} size="lg" />
       </button>
-      {open && <AvatarMenu onPick={onPick} onClose={close} />}
+      {open && <AvatarMenu id={id} avatar={avatar} onPick={onPick} onClose={close} />}
     </span>
   );
 }
 
-export function NewBotDialog({ bots, onCreated }: { bots: Bot[]; onCreated(bot: Bot): void }) {
+export function NewBotDialog({ onCreated }: { onCreated(bot: Bot): void }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const [avatar, setAvatar] = useState('');
+  const [draftId, setDraftId] = useState(() => crypto.randomUUID());
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const taken = useRef(bots);
   const createdBot = useRef(false);
-  taken.current = bots;
   useEffect(() => {
     const show = () => {
-      const free = botEmojis.filter((emoji) => !taken.current.some((bot) => bot.avatar === emoji));
-      const choices = free.length ? free : botEmojis;
-      setAvatar(choices[Math.floor(Math.random() * choices.length)]!);
+      setAvatar('');
+      setDraftId(crypto.randomUUID());
       setName('');
       setError('');
       createdBot.current = false;
@@ -642,7 +700,7 @@ export function NewBotDialog({ bots, onCreated }: { bots: Bot[]; onCreated(bot: 
       const created = await api<Bot>('/api/bots', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name, avatar }),
+        body: JSON.stringify({ id: draftId, name, avatar }),
       });
       botsChanged();
       createdBot.current = true;
@@ -672,7 +730,25 @@ export function NewBotDialog({ bots, onCreated }: { bots: Bot[]; onCreated(bot: 
           }}
         >
           <div className="new-bot-identity">
-            <AvatarField name={name.trim() || 'A'} avatar={avatar} onPick={setAvatar} />
+            <AvatarField
+              id={draftId}
+              name={name.trim() || 'A'}
+              avatar={avatar}
+              onPick={setAvatar}
+            />
+            {(!avatar || avatarCreature(avatar)) && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Draw a different creature"
+                title="Draw a different creature"
+                disabled={busy}
+                onClick={() => setAvatar(newCreatureAvatar())}
+              >
+                <RotateCw size={14} aria-hidden="true" />
+              </Button>
+            )}
             <Input
               autoFocus
               aria-label="Name"
@@ -841,16 +917,35 @@ export function BotPanel({
   onClose(): void;
   onClosed(): void;
 }) {
+  const [policyDirty, setPolicyDirty] = useState(false);
+  const [decisionDirty, setDecisionDirty] = useState(false);
+  const [accessDirty, setAccessDirty] = useState(false);
+  const [exit, setExit] = useState<{ run(): void }>();
+  const dirty = useRef(false);
+  dirty.current = policyDirty || decisionDirty || accessDirty;
+  const closePanel = () => {
+    if (dirty.current) setExit({ run: onClose });
+    else onClose();
+  };
+  useEffect(
+    () =>
+      guardNavigation((_path, run) => {
+        if (!dirty.current) return true;
+        setExit({ run });
+        return false;
+      }),
+    [],
+  );
   useEffect(() => {
     const key = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
-      onClose();
+      closePanel();
     };
     document.addEventListener('keydown', key);
     return () => document.removeEventListener('keydown', key);
-  }, [onClose]);
+  }, [onClose, policyDirty, decisionDirty, accessDirty]);
   const close = (
-    <Button variant="ghost" size="icon" aria-label="Close settings" onClick={onClose}>
+    <Button variant="ghost" size="icon" aria-label="Close settings" onClick={closePanel}>
       <X size={16} aria-hidden="true" />
     </Button>
   );
@@ -871,8 +966,10 @@ export function BotPanel({
           {bot ? (
             <AvatarField
               key={bot.id}
+              id={bot.id}
               name={bot.name}
               avatar={bot.avatar}
+              status={bot.status}
               onPick={(avatar) => changeBot(bot.id, { avatar })}
             />
           ) : (
@@ -917,7 +1014,28 @@ export function BotPanel({
                 </div>
               </div>
               <div className="panel-row">
-                <BotToolAccessSettings key={bot.id} bot={bot} onSaved={botsChanged} />
+                <BotToolAccessSettings
+                  key={bot.id}
+                  bot={bot}
+                  onSaved={botsChanged}
+                  onDirtyChange={setAccessDirty}
+                />
+              </div>
+              <details className="panel-row">
+                <summary>Policies</summary>
+                <Policies key={bot.id} botId={bot.id} onDirtyChange={setPolicyDirty} />
+              </details>
+              <details className="panel-row">
+                <summary>Decisions</summary>
+                <Decisions key={bot.id} botId={bot.id} onDirtyChange={setDecisionDirty} />
+              </details>
+              <div className="panel-row">
+                <p>
+                  Setup status:{' '}
+                  {bot.setup?.status === 'complete'
+                    ? 'Ready — current setup accepted'
+                    : 'Needs setup — ordinary work is paused'}
+                </p>
               </div>
             </div>
           </>
@@ -952,6 +1070,34 @@ export function BotPanel({
           </>
         )}
       </div>
+      <Dialog
+        open={Boolean(exit)}
+        onOpenChange={(open) => {
+          if (!open) setExit(undefined);
+        }}
+      >
+        <DialogContent>
+          <DialogTitle>Discard unsaved bot settings?</DialogTitle>
+          <DialogDescription>
+            Your saved settings will not change. Unsaved policy, decision and proposal edits will be
+            lost.
+          </DialogDescription>
+          <Button variant="outline" onClick={() => setExit(undefined)}>
+            Keep editing
+          </Button>
+          <Button
+            variant="destructive"
+            onClick={() => {
+              const next = exit;
+              setExit(undefined);
+              dirty.current = false;
+              next?.run();
+            }}
+          >
+            Discard draft
+          </Button>
+        </DialogContent>
+      </Dialog>
     </aside>
   );
 }
@@ -959,7 +1105,7 @@ export function BotPanel({
 export function BotEmpty({ bot }: { bot: Bot }): ReactNode {
   return (
     <div className="bot-empty-chat">
-      <BotAvatar name={bot.name} avatar={bot.avatar} size="lg" />
+      <BotAvatar id={bot.id} name={bot.name} avatar={bot.avatar} status={bot.status} size="lg" />
       <p>Hi, I’m {bot.name}. What can I take off your plate?</p>
       {bot.job && <p className="bot-empty-job">{bot.job}</p>}
     </div>

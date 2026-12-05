@@ -24,6 +24,8 @@ import { createErrorRedactor } from './redaction.ts';
 import type { CaptureAnalytics } from './analytics.ts';
 import type { TrustBasis } from './trust-basis.ts';
 import type { createPolicies } from './policies.ts';
+import type { DecisionContext } from '../ports/decisions.ts';
+import { assertBotReady, decisionBotScope } from './bot-configuration.ts';
 import {
   ownerChatRevision,
   validateInstructionChange,
@@ -343,7 +345,11 @@ export async function createApprovals(
     client: PoolClient | undefined,
     context: { turn: TurnRef; confirmed: boolean },
   ) => Promise<void>,
-  interpret?: (reply: string, signal?: AbortSignal) => Promise<boolean | undefined>,
+  interpret?: (
+    reply: string,
+    signal?: AbortSignal,
+    context?: DecisionContext,
+  ) => Promise<boolean | undefined>,
   describe?: (
     proposal: ApprovalDescription,
     signal?: AbortSignal,
@@ -353,6 +359,7 @@ export async function createApprovals(
   classifyRepeat?: (
     input: ApprovalRepeat,
     signal?: AbortSignal,
+    context?: DecisionContext,
   ) => Promise<'new' | 'same' | 'uncertain'>,
   policies?: Pick<Awaited<ReturnType<typeof createPolicies>>, 'check' | 'assertDispatch'>,
 ) {
@@ -396,6 +403,7 @@ export async function createApprovals(
       instructionChange?: InstructionChange;
     } = {},
   ) {
+    await assertBotReady(pool, ownerId, turn.turnId);
     const instructionChange = options.instructionChange
       ? structuredClone(options.instructionChange)
       : undefined;
@@ -422,6 +430,7 @@ export async function createApprovals(
     options.signal?.throwIfAborted();
     const inspect = async (client: PoolClient, describing = false) => {
       options.signal?.throwIfAborted();
+      await assertBotReady(client, ownerId, turn.turnId);
       const current = await turnRow(client, turn.turnId);
       if (!current || current.thread_id !== turn.threadId)
         throw conflict('This turn is no longer running.');
@@ -714,10 +723,9 @@ export async function createApprovals(
       if ('repeat' in existing && existing.repeat && classifyRepeat) {
         const candidate = existing.repeat;
         let repeatFailure: unknown;
-        const decision = await classifyRepeat(
-          structuredClone(candidate.input),
-          options.signal,
-        ).catch((error: unknown) => {
+        const decision = await classifyRepeat(structuredClone(candidate.input), options.signal, {
+          turnId: turn.turnId,
+        }).catch((error: unknown) => {
           repeatFailure = error;
           return 'uncertain' as const;
         });
@@ -947,7 +955,8 @@ export async function createApprovals(
     const approvalId = approval.id as string;
     if (input.hasAttachments) return { approvalId };
     try {
-      const approved = await interpret(input.text, input.signal);
+      await assertBotReady(pool, ownerId, approval.turn_id);
+      const approved = await interpret(input.text, input.signal, { turnId: approval.turn_id });
       return approved === undefined ? { approvalId } : { approvalId, approved };
     } catch (error) {
       if (input.signal?.aborted) throw error;
@@ -1053,6 +1062,15 @@ export async function createApprovals(
       ).rows[0];
       if (!selected) return undefined;
       const refused = await (async () => {
+        await assertBotReady(client, ownerId, turnId);
+        await assertBotReady(client, ownerId, selected.turn_id);
+        if (
+          (await decisionBotScope(client, ownerId, { turnId })) !==
+          (await decisionBotScope(client, ownerId, { turnId: selected.turn_id }))
+        )
+          throw conflict(
+            'The confirmation execution belongs to a different bot scope. Nothing ran.',
+          );
         await policies?.assertDispatch(
           { threadId: selected.thread_id, turnId },
           selected.action,

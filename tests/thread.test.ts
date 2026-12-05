@@ -82,8 +82,8 @@ test(
       await admin.query(`DROP SCHEMA ${schema} CASCADE`);
       await admin.end();
     });
-    await pool.query(`CREATE TABLE bots(id uuid PRIMARY KEY,owner_id text,archived_at timestamptz);
-      CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,bot_id uuid);
+    await pool.query(`CREATE TABLE bots(id uuid PRIMARY KEY,owner_id text,archived_at timestamptz,setup_status text DEFAULT 'complete',config_revision integer DEFAULT 0);
+      CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,bot_id uuid,source text DEFAULT 'user',background boolean DEFAULT false,session_id uuid,bot_config_revision integer DEFAULT 0,bot_setup_pending boolean DEFAULT false);
       CREATE TABLE app_connections(id uuid PRIMARY KEY,owner_id text);
       CREATE TABLE discovered_connections(id uuid PRIMARY KEY,owner_id text,paths jsonb)`);
     const ownerId = 'synthetic-policy-owner';
@@ -6364,6 +6364,245 @@ test(
       });
 
       await t.test(
+        'pending bots stay setup-only before context, work and queued confirmations, including inherited turns',
+        async () => {
+          const { assertBotReady, botExecutionMode } =
+            await import('../src/server/bot-configuration.ts');
+          const { createBotToolAccess } = await import('../src/server/bot-tool-access.ts');
+          await waitFor(settledThread);
+          const bot = randomUUID();
+          const threadId = (await thread.activeThread()).id;
+          const created: string[] = [];
+          const original = { ...dependencies };
+          const calls = {
+            runtime: 0,
+            context: 0,
+            inventory: 0,
+            confirmation: 0,
+            model: 0,
+            external: 0,
+          };
+          let questions = 0;
+          Object.assign(dependencies, {
+            runTurn: async () => {
+              calls.runtime++;
+              return { status: 'succeeded' };
+            },
+            startTurn: async () => {
+              calls.context++;
+            },
+            taskContext: async () => {
+              calls.context++;
+              return undefined;
+            },
+            connectedApps: async () => {
+              calls.inventory++;
+              return [];
+            },
+            executeConfirmation: async () => {
+              calls.confirmation++;
+              return undefined;
+            },
+            workModel: async () => {
+              calls.model++;
+              return undefined;
+            },
+            setupTurn: async (_turn: unknown, signal: AbortSignal) => {
+              signal.throwIfAborted();
+              questions++;
+              return 'Synthetic setup question.';
+            },
+          });
+          await db.pool.query(
+            `INSERT INTO bots(id,owner_id,name,job,avatar,model,uid) VALUES($1,$2,'Synthetic pending bot','','🧾','{"connectionId":"00000000-0000-4000-8000-000000000000","modelId":"synthetic","effort":"medium"}',100001)`,
+            [bot, ownerId],
+          );
+          try {
+            for (const text of ['Synthetic setup start', 'Synthetic setup answer']) {
+              const submitted = await thread.submitUserMessage(text, [], { botId: bot });
+              created.push(submitted.turnId);
+              await waitFor(
+                async () =>
+                  (await db.pool.query('SELECT status FROM turns WHERE id=$1', [submitted.turnId]))
+                    .rows[0]?.status === 'succeeded',
+              );
+              assert.equal(await botExecutionMode(db.pool, ownerId, submitted.turnId), 'setup');
+              await assert.rejects(
+                assertBotReady(db.pool, ownerId, submitted.turnId),
+                /only discuss its setup/,
+              );
+              await assert.rejects(
+                createBotToolAccess(db.pool, ownerId).assert(
+                  submitted.turnId,
+                  randomUUID(),
+                  undefined,
+                  'SYNTHETIC_MAIL_READ',
+                ),
+                /setup/,
+              );
+            }
+            assert.equal(questions, 2);
+            assert.deepEqual(calls, {
+              runtime: 0,
+              context: 0,
+              inventory: 0,
+              confirmation: 0,
+              model: 0,
+              external: 0,
+            });
+            for (const source of ['task', 'schedule', 'event', 'resume'] as const) {
+              await assert.rejects(
+                thread.enqueueTurn('Synthetic forbidden work', {
+                  source,
+                  botId: bot,
+                  parentTurnId: created[0],
+                }),
+                /setup/,
+              );
+              const inherited = randomUUID();
+              created.push(inherited);
+              await db.pool.query(
+                `INSERT INTO turns(id,owner_id,thread_id,parent_turn_id,source,prompt,background) VALUES($1,$2,$3,$4,$5,'Synthetic stale queued work',true)`,
+                [inherited, ownerId, threadId, created[0], source],
+              );
+              assert.equal(
+                (await db.pool.query('SELECT bot_id FROM turns WHERE id=$1', [inherited])).rows[0]
+                  .bot_id,
+                bot,
+              );
+            }
+            const mainDrain = await thread.enqueueTurn('Synthetic gate drain', { source: 'event' });
+            await waitFor(
+              async () =>
+                (await db.pool.query('SELECT status FROM turns WHERE id=$1', [mainDrain])).rows[0]
+                  ?.status === 'succeeded',
+            );
+            for (const id of created.slice(2))
+              assert.equal(
+                (await db.pool.query('SELECT status FROM turns WHERE id=$1', [id])).rows[0].status,
+                'failed',
+              );
+            assert.deepEqual(calls, {
+              runtime: 1,
+              context: 3,
+              inventory: 1,
+              confirmation: 1,
+              model: 1,
+              external: 0,
+            });
+            let releaseSetup!: () => void;
+            let enteredSetup = false;
+            dependencies.setupTurn = async () => {
+              enteredSetup = true;
+              await new Promise<void>((resolve) => {
+                releaseSetup = resolve;
+              });
+              return 'Synthetic stopped setup result.';
+            };
+            const stopped = await thread.submitUserMessage('Synthetic stopped setup', [], {
+              botId: bot,
+            });
+            created.push(stopped.turnId);
+            await waitFor(() => enteredSetup);
+            await thread.stopThread(undefined, { botId: bot });
+            releaseSetup();
+            await waitFor(settledThread);
+            assert.equal(
+              (await db.pool.query('SELECT status FROM turns WHERE id=$1', [stopped.turnId]))
+                .rows[0].status,
+              'cancelled',
+            );
+            assert.equal(
+              (
+                await db.pool.query(
+                  "SELECT count(*)::int AS n FROM messages WHERE turn_id=$1 AND role='assistant'",
+                  [stopped.turnId],
+                )
+              ).rows[0].n,
+              0,
+            );
+            await assert.rejects(
+              thread.withTurnLock(stopped.turnId, async (client) => {
+                await client.query("UPDATE bots SET setup_answers='{}' WHERE id=$1", [bot]);
+              }),
+              { statusCode: 409 },
+            );
+            await db.pool.query("UPDATE bots SET setup_status='complete' WHERE id=$1", [bot]);
+            const fresh = await thread.submitUserMessage('Synthetic fresh work after setup', [], {
+              botId: bot,
+            });
+            created.push(fresh.turnId);
+            await waitFor(
+              async () =>
+                (await db.pool.query('SELECT status FROM turns WHERE id=$1', [fresh.turnId]))
+                  .rows[0]?.status === 'succeeded',
+            );
+            assert.equal(await botExecutionMode(db.pool, ownerId, fresh.turnId), 'ready');
+            assert.equal(calls.runtime, 2);
+            await db.pool.query("UPDATE bots SET setup_status='pending' WHERE id=$1", [bot]);
+            const pending = randomUUID();
+            created.push(pending);
+            await db.pool.query(
+              `INSERT INTO turns(id,owner_id,thread_id,bot_id,session_id,source,prompt,status) VALUES($1,$2,$3,$4,$4,'resume','Synthetic queued confirmation','running')`,
+              [pending, ownerId, threadId, bot],
+            );
+            const direct = await createApprovals(async () => {
+              calls.external++;
+              return {};
+            });
+            for (const state of ['pending', 'completed-current', 'archived', 'changed'] as const) {
+              if (state === 'completed-current') {
+                await db.pool.query("UPDATE bots SET setup_status='complete' WHERE id=$1", [bot]);
+                await assert.rejects(
+                  assertBotReady(db.pool, ownerId, pending),
+                  /queued during setup/,
+                );
+                await assert.rejects(
+                  thread.submitUserMessage('Stale setup dialogue', [], {
+                    botId: bot,
+                    setupOnly: true,
+                  }),
+                  /already complete/,
+                );
+              }
+              if (state === 'archived')
+                await db.pool.query('UPDATE bots SET archived_at=now() WHERE id=$1', [bot]);
+              if (state === 'changed')
+                await db.pool.query(
+                  "UPDATE bots SET archived_at=NULL,config_revision=config_revision+1,setup_status='complete' WHERE id=$1",
+                  [bot],
+                );
+              const approvalId = randomUUID();
+              await db.pool.query(
+                "INSERT INTO approvals(id,owner_id,thread_id,turn_id,execution_turn_id,action,args,status) VALUES($1,$2,$3,$4,$5,'SYNTHETIC_SEND','{}','confirmed')",
+                [approvalId, ownerId, threadId, created[0], pending],
+              );
+              await direct.executeConfirmed(pending, new AbortController().signal);
+              assert.equal(
+                (await db.pool.query('SELECT status FROM approvals WHERE id=$1', [approvalId]))
+                  .rows[0].status,
+                'expired',
+              );
+            }
+            assert.equal(calls.external, 0);
+            await assert.rejects(
+              assertBotReady(db.pool, ownerId, created[0]),
+              /configuration changed|queued during setup/,
+            );
+          } finally {
+            Object.assign(dependencies, original);
+            for (const key of Object.keys(dependencies))
+              if (!(key in original)) Reflect.deleteProperty(dependencies, key);
+            await db.pool.query(
+              "UPDATE turns SET status='cancelled' WHERE id=ANY($1::uuid[]) AND status IN ('queued','running')",
+              [created],
+            );
+            await db.pool.query('DELETE FROM bots WHERE id=$1', [bot]);
+          }
+        },
+      );
+
+      await t.test(
         'a bot chat runs in its own session and keeps its messages, owner words, approvals and stop to itself',
         async () => {
           await waitFor(settledThread);
@@ -6399,7 +6638,7 @@ test(
           const { recentOwnerWords } = await import('../src/server/owner-instructions.ts');
           try {
             await db.pool.query(
-              `INSERT INTO bots(id,owner_id,name,job,avatar,model,uid) VALUES($1,$2,'Synthetic bot','Synthetic job','🧾','{"connectionId":"00000000-0000-4000-8000-000000000000","modelId":"synthetic","effort":"medium"}',100000)`,
+              `INSERT INTO bots(id,owner_id,name,job,avatar,model,uid,setup_status,tool_access) VALUES($1,$2,'Synthetic bot','Synthetic job','🧾','{"connectionId":"00000000-0000-4000-8000-000000000000","modelId":"synthetic","effort":"medium"}',100000,'complete','{"mode":"all"}')`,
               [bot, ownerId],
             );
             const main = await thread.submitUserMessage('Synthetic main request');
@@ -6453,8 +6692,9 @@ test(
               assert.deepEqual(saved.json().toolAccess, { mode: 'selected', grants: [] });
               await assert.rejects(
                 access.assert(chat.turnId, randomUUID(), undefined, 'FIXTURE_READ'),
-                /cannot use/,
+                /setup/,
               );
+              await db.pool.query("UPDATE bots SET setup_status='complete' WHERE id=$1", [bot]);
               assert.deepEqual(await access.policy(main.turnId), { mode: 'all' });
               await assert.rejects(
                 createBotToolAccess(db.pool, 'foreign-owner').policy(chat.turnId),
@@ -6509,7 +6749,11 @@ test(
                   mode: 'selected',
                   grants: [grant],
                 });
-                await access.assert(chat.turnId, connectionId, pathId, 'read_records');
+                await assert.rejects(
+                  access.assert(chat.turnId, connectionId, pathId, 'read_records'),
+                  /setup/,
+                );
+                await db.pool.query("UPDATE bots SET setup_status='complete' WHERE id=$1", [bot]);
                 const resumed = randomUUID();
                 const scheduled = randomUUID();
                 created.push(resumed, scheduled);
@@ -6532,7 +6776,7 @@ test(
                 }
                 await assert.rejects(
                   access.assert(chat.turnId, connectionId, pathId, 'delete_records'),
-                  /cannot use/,
+                  /configuration changed/,
                 );
                 await db.pool.query('DELETE FROM discovered_connections WHERE id=$1', [
                   connectionId,
@@ -6552,7 +6796,14 @@ test(
                 payload: { mode: 'all' },
               });
               assert.equal(restored.statusCode, 200, restored.body);
-              await access.assert(chat.turnId, randomUUID(), undefined, 'FIXTURE_READ');
+              await db.pool.query("UPDATE bots SET setup_status='complete' WHERE id=$1", [bot]);
+              const fresh = randomUUID();
+              created.push(fresh);
+              await db.pool.query(
+                "INSERT INTO turns(id,owner_id,thread_id,bot_id,session_id,source,prompt,status) VALUES($1,$2,$3,$4,$4,'user','Synthetic fresh bot access','succeeded')",
+                [fresh, ownerId, threadId, bot],
+              );
+              await access.assert(fresh, randomUUID(), undefined, 'FIXTURE_READ');
             } finally {
               await settings.close();
             }

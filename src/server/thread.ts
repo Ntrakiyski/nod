@@ -95,6 +95,7 @@ import { redactSecretText } from './redaction.ts';
 import { backgroundVisibilitySql, loadConversationLanguage } from './communication.ts';
 import { resemblesTaskAcknowledgement } from '../shared/task-ack.ts';
 import { createCardInteractions } from './card-interactions.ts';
+import { assertBotReady, botExecutionMode } from './bot-configuration.ts';
 
 const queue = 'thread-drain';
 const cardInteractions = createCardInteractions(pool, ownerId);
@@ -244,6 +245,7 @@ interface EnqueueTurnOptions {
   client?: PoolClient;
 }
 interface SubmitUserMessageOptions {
+  setupOnly?: true;
   chatClearedAt?: string | null;
   threadId?: string;
   sourceId?: string;
@@ -373,6 +375,7 @@ export interface ThreadDependencies {
   settleTask?: (turn: TurnRef, result: string, finishMessageId?: string) => Promise<void>;
   taskLedger?: (threadId: string) => Promise<NonNullable<RuntimeContext['tasks']>>;
   startTurn?: (turn: TurnRef) => Promise<void>;
+  setupTurn?: (turn: TurnRef, signal: AbortSignal) => Promise<string>;
   runTurn: (context: RuntimeContext) => Promise<RuntimeResult>;
   speech: Pick<SpeechService, 'synthesize'> & Partial<Pick<SpeechService, 'configured'>>;
   audioReplies?: () => Promise<SpeechReplyMode>;
@@ -803,6 +806,7 @@ export async function enqueueTurn(prompt: string, options: EnqueueTurnOptions) {
           options.sourceId,
         ])
       ).rows[0].id as string;
+    await assertBotReady(client, ownerId, id);
     await sendDrain(client, thread.id, options.startAfter);
     return id;
   };
@@ -951,13 +955,14 @@ export async function submitUserMessage(
       confirmation.hasAttachments)
   )
     throw httpError('Answer the approval with the button you chose.', 400);
-  const answer = options.questionAnswer
-    ? undefined
-    : options.approvalAnswer
-      ? options.approvalAnswer
-      : options.client
-        ? options.answer
-        : await readAnswer(text, confirmation.hasAttachments, options, confirmAction, stop);
+  const answer =
+    options.setupOnly || options.questionAnswer
+      ? undefined
+      : options.approvalAnswer
+        ? options.approvalAnswer
+        : options.client
+          ? options.answer
+          : await readAnswer(text, confirmation.hasAttachments, options, confirmAction, stop);
   let inserted = false;
   const markInserted = () => {
     inserted = true;
@@ -969,6 +974,20 @@ export async function submitUserMessage(
       throw httpError('This conversation has been reset. Reload it before continuing.');
     const botId = options.botId ?? null;
     const session = botId ?? thread.id;
+    if (
+      options.setupOnly &&
+      (!botId ||
+        !(
+          await client.query(
+            "SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL AND setup_status='pending' FOR SHARE",
+            [botId, ownerId],
+          )
+        ).rowCount)
+    )
+      throw httpError(
+        'This bot’s setup changed or is already complete. Reload before starting fresh work.',
+        409,
+      );
     if (
       botId &&
       !(
@@ -1061,7 +1080,7 @@ export async function submitUserMessage(
       throw httpError('Select a passage of 4,000 characters or fewer.');
     const live = !stop.aborted;
     const confirmed =
-      options.questionAnswer || !live
+      options.setupOnly || options.questionAnswer || !live
         ? undefined
         : await confirmAction?.accept(
             client,
@@ -1089,22 +1108,23 @@ export async function submitUserMessage(
       live &&
       options.replyToMessageId &&
       (await taskReply?.(client, thread.id, options.replyToMessageId));
-    const question = live
-      ? taskTarget ||
-        choiceQuestion ||
-        confirmed?.waiting ||
-        (
-          await client.query(
-            `SELECT u.id,u.session_id,u.background FROM turns u JOIN messages m ON m.turn_id=u.id AND m.owner_id=u.owner_id
+    const question =
+      live && !options.setupOnly
+        ? taskTarget ||
+          choiceQuestion ||
+          confirmed?.waiting ||
+          (
+            await client.query(
+              `SELECT u.id,u.session_id,u.background FROM turns u JOIN messages m ON m.turn_id=u.id AND m.owner_id=u.owner_id
        WHERE u.owner_id=$1 AND u.thread_id=$2 AND (u.channel=$3 OR $4::uuid IS NOT NULL) AND u.status='waiting' AND u.waiting_reason='question'
          AND m.role='assistant' AND (($4::uuid IS NOT NULL AND m.id=$4) OR ($4::uuid IS NULL AND u.session_id=$5))
          AND m.id=(SELECT q.id FROM messages q WHERE q.turn_id=u.id AND q.owner_id=u.owner_id AND q.role='assistant' ORDER BY q.created_at DESC,q.id DESC LIMIT 1)
          AND NOT ${laterSupersedingTurnSql}
        ORDER BY m.created_at DESC,m.id DESC LIMIT 1`,
-            [ownerId, thread.id, channel, options.replyToMessageId ?? null, session],
-          )
-        ).rows[0]
-      : undefined;
+              [ownerId, thread.id, channel, options.replyToMessageId ?? null, session],
+            )
+          ).rows[0]
+        : undefined;
     const sessionId = question?.session_id ?? session;
     const coalesce =
       live &&
@@ -1135,7 +1155,7 @@ export async function submitUserMessage(
     );
     if (taskTarget) await taskTarget.record(turnId);
     if (live) {
-      await confirmAction?.close(client, sessionId, turnId);
+      if (!options.setupOnly) await confirmAction?.close(client, sessionId, turnId);
       if (
         choiceQuestion &&
         options.replyToMessageId &&
@@ -2462,8 +2482,10 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
   const providerChannel = String(turn.channel).split(':')[0];
   let routed: Awaited<ReturnType<NonNullable<ThreadDependencies['workModel']>>>;
   let routeError: unknown;
+  let startupMode: 'ready' | 'setup' | undefined;
   try {
-    routed = await dependencies.workModel?.(turn.id);
+    startupMode = await botExecutionMode(pool, ownerId, turn.id);
+    if (startupMode === 'ready') routed = await dependencies.workModel?.(turn.id);
   } catch (error) {
     routeError = error;
   }
@@ -2566,15 +2588,20 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
   };
   if (
     intentLine &&
+    startupMode === 'ready' &&
     turn.source === 'user' &&
     !String(turn.source_id ?? '').startsWith('reaction-reply:') &&
     String(turn.prompt ?? '').trim()
   )
-    void showIntent(turn, turn.prompt, 0, intentLine, signal, current).catch(intentFailed);
+    void (async () => {
+      await assertBotReady(pool, ownerId, turnId);
+      await showIntent(turn, turn.prompt, 0, intentLine, signal, current);
+    })().catch(intentFailed);
   const fenced =
     <A extends unknown[], R>(call: (...args: A) => Promise<R>) =>
     async (...args: A) => {
       await ensureCurrent();
+      await assertBotReady(pool, ownerId, turnId);
       return call(...args);
     };
   const replies: Array<{ id: string; text: string; source: string }> = [];
@@ -2786,6 +2813,16 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
   };
   const shared: Artifact[] = [];
   try {
+    if ((await botExecutionMode(pool, ownerId, turnId)) === 'setup') {
+      if (!dependencies.setupTurn)
+        throw new Error(
+          'Bot setup questions are unavailable. Open this bot’s setup settings to continue.',
+        );
+      await post(await dependencies.setupTurn(ref, signal));
+      await current((client) => finishTurn(client, turnId, 'succeeded'));
+      outcome = 'succeeded';
+      return;
+    }
     if (
       (turn.source_id && (await dependencies.skipTurn?.(turn.source_id))) ||
       (turn.bot_id &&
@@ -2843,7 +2880,8 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
             ),
           );
         },
-        dependencies.mailCheck ?? noMailCheck,
+        (emails, checkSignal) =>
+          (dependencies.mailCheck ?? noMailCheck)(emails, checkSignal, { turnId }),
         operation,
         nested,
       );
@@ -2853,6 +2891,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
     const confirmed = await dependencies.executeConfirmation?.(turnId, signal);
     if (confirmed) turn.prompt = confirmed.prompt;
     await ensureCurrent();
+    await assertBotReady(pool, ownerId, turnId);
     const loaded = await loadTurnContext(turn, dependencies);
     const proactivity = await dependencies.proactivity?.(ref, signal);
     sourceMessageId = loaded.sourceMessageId;
@@ -3082,6 +3121,10 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       threadId,
       turnId,
       sessionId: turn.session_id,
+      assertCapability: async () => {
+        await ensureCurrent();
+        await assertBotReady(pool, ownerId, turnId);
+      },
       resumed: turn.source === 'resume' || Boolean(turn.parent_turn_id),
       prompt: initialPrompt,
       background: turn.background,

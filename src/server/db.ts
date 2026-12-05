@@ -3,6 +3,7 @@ import pg from 'pg';
 import { databaseUrl, ownerId } from './config.ts';
 import { locksTable } from './locks.ts';
 import { transaction } from './transaction.ts';
+import { botConfigurationMigration, botExecutionScopeMigration } from './bot-configuration.ts';
 
 export function poolSize(value: string | undefined, fallback: number) {
   const size = value === undefined ? fallback : Number(value);
@@ -164,6 +165,8 @@ export async function initializeDatabase() {
     );
     ALTER TABLE bots ADD COLUMN IF NOT EXISTS objective text NOT NULL DEFAULT '';
     ALTER TABLE bots ADD COLUMN IF NOT EXISTS tool_access jsonb NOT NULL DEFAULT '{"mode":"all"}';
+    ${botConfigurationMigration};
+    ${botExecutionScopeMigration};
     CREATE UNIQUE INDEX IF NOT EXISTS bots_name ON bots(owner_id,lower(name)) WHERE archived_at IS NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS bots_uid ON bots(owner_id,uid);
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS bot_id uuid;

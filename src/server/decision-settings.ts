@@ -6,6 +6,7 @@ import type {
   DecisionQuestion,
   DecisionReview,
   ModelReview,
+  DecisionContext,
 } from '../ports/decisions.ts';
 import type { ModelDefinition } from '../ports/models.ts';
 import type { ModelMethod, ModelProvider, ModelSelection } from '../shared/models.ts';
@@ -24,6 +25,14 @@ import {
 import { modelPricing, modelSelectionInput } from './models.ts';
 import { transaction } from './transaction.ts';
 import { createTrustReview } from './trust-review.ts';
+import {
+  assertBotReady,
+  BotConfigurationError,
+  BotSetupRequiredError,
+  decisionBotScope,
+  ownedBotConfiguration,
+  lockConfigurationReview,
+} from './bot-configuration.ts';
 
 const nativeIds = nativeDecisionModels.map((entry) => entry.id);
 export const decisionSettingInput = z.union([
@@ -120,14 +129,22 @@ export function createDecisionSettings(options: {
   }
   async function read(client: Pool | PoolClient = database) {
     const row = (
-      await client.query<{ revision: number; settings: DecisionSettings }>(
-        'SELECT revision,settings FROM decision_settings WHERE owner_id=$1',
+      await client.query<{
+        revision: number;
+        settings: DecisionSettings;
+        bot_overrides: Record<string, DecisionSettings>;
+      }>(
+        'SELECT revision,settings,bot_overrides FROM decision_settings WHERE owner_id=$1' +
+          (client === database ? '' : ' FOR SHARE'),
         [ownerId],
       )
     ).rows[0];
     return {
       revision: row?.revision ?? 0,
       settings: row ? decisionSettingsInput.shape.settings.parse(row.settings) : defaults(),
+      overrides: z
+        .record(z.uuid(), decisionSettingsInput.shape.settings)
+        .parse(row?.bot_overrides ?? {}),
     };
   }
   function choices(purpose: DecisionPurpose, rows: Connection[]): DecisionChoice[] {
@@ -210,14 +227,24 @@ export function createDecisionSettings(options: {
       );
     });
   }
-  async function view(): Promise<DecisionsResponse> {
-    const [state, rows] = await Promise.all([read(), connections()]);
+  async function view(
+    botId?: string,
+    db: Pool | PoolClient = database,
+  ): Promise<DecisionsResponse> {
+    if (botId) await ownedBotConfiguration(db, ownerId, botId);
+    const [state, rows] =
+      db === database
+        ? await Promise.all([read(db), connections(db)])
+        : [await read(db), await connections(db)];
+    const scoped = botId ? (state.overrides[botId] ?? defaults()) : state.settings;
     return {
       revision: state.revision,
+      ...(botId ? { botId } : {}),
       purposes: decisionPurposes.map((purpose) => {
-        const saved = state.settings[purpose];
-        const choice = saved && find(purpose, saved, rows);
-        const current = saved
+        const saved = scoped[purpose];
+        const effective = saved ?? (botId ? state.settings[purpose] : null);
+        const choice = effective && find(purpose, effective, rows);
+        const current = effective
           ? {
               effective: choice
                 ? `${choice.name} · ${choice.source}`
@@ -234,10 +261,11 @@ export function createDecisionSettings(options: {
         return {
           purpose,
           saved,
-          source: saved ? 'explicit' : 'default',
+          source: saved ? 'explicit' : botId ? 'platform' : 'default',
+          ...(botId ? { inherited: state.settings[purpose] } : {}),
           ...current,
           deadlineMs:
-            purpose === 'access' || purpose === 'approval_reply' || saved?.kind === 'native'
+            purpose === 'access' || purpose === 'approval_reply' || effective?.kind === 'native'
               ? deadlineMs(purpose)
               : null,
           choices: choices(purpose, rows),
@@ -245,9 +273,15 @@ export function createDecisionSettings(options: {
       }),
     };
   }
-  async function save(input: unknown) {
+  async function save(
+    input: unknown,
+    botId?: string,
+    validate?: (client: PoolClient) => Promise<void>,
+  ) {
     const body = decisionSettingsInput.parse(input);
     await transaction(async (client) => {
+      if (validate) await lockConfigurationReview(client, ownerId);
+      if (botId) await ownedBotConfiguration(client, ownerId, botId, true);
       await client.query(
         'INSERT INTO decision_settings(owner_id) VALUES($1) ON CONFLICT DO NOTHING',
         [ownerId],
@@ -256,29 +290,53 @@ export function createDecisionSettings(options: {
         ownerId,
       ]);
       const state = await read(client);
+      await validate?.(client);
+      const scoped = botId ? (state.overrides[botId] ?? defaults()) : state.settings;
       if (state.revision !== body.revision)
         throw unavailable('Decision settings changed. Reload before saving.', 409);
       const rows = await connections(client);
       for (const purpose of decisionPurposes) {
         const setting = body.settings[purpose];
-        if (!setting || JSON.stringify(setting) === JSON.stringify(state.settings[purpose]))
-          continue;
+        if (!setting || JSON.stringify(setting) === JSON.stringify(scoped[purpose])) continue;
         const choice = find(purpose, setting, rows);
         if (!choice?.available)
           throw unavailable(
             choice?.reason ?? 'Choose an available evaluator on one of your model connections.',
           );
       }
-      await client.query(
-        'UPDATE decision_settings SET revision=revision+1,settings=$2 WHERE owner_id=$1',
-        [ownerId, JSON.stringify(body.settings)],
-      );
+      if (botId) {
+        await client.query(
+          'UPDATE decision_settings SET revision=revision+1,bot_overrides=$2 WHERE owner_id=$1',
+          [ownerId, JSON.stringify({ ...state.overrides, [botId]: body.settings })],
+        );
+        if (JSON.stringify(scoped) !== JSON.stringify(body.settings))
+          await client.query(
+            "UPDATE bots SET config_revision=config_revision+1,setup_status='pending',updated_at=now() WHERE id=$1 AND owner_id=$2",
+            [botId, ownerId],
+          );
+      } else
+        await client.query(
+          'UPDATE decision_settings SET revision=revision+1,settings=$2 WHERE owner_id=$1',
+          [ownerId, JSON.stringify(body.settings)],
+        );
     }, database);
-    return view();
+    return view(botId);
   }
-  async function resolve(purpose: DecisionPurpose): Promise<DecisionReview | undefined> {
+  async function resolve(
+    purpose: DecisionPurpose,
+    context?: DecisionContext,
+  ): Promise<DecisionReview | undefined> {
+    const botId = await decisionBotScope(database, ownerId, context);
+    if (context && 'turnId' in context) await assertBotReady(database, ownerId, context.turnId);
+    if (
+      botId &&
+      (await ownedBotConfiguration(database, ownerId, botId)).setup_status !== 'complete'
+    )
+      throw new BotSetupRequiredError(
+        'This bot needs setup before decision checks can review ordinary work.',
+      );
     const state = await read();
-    const setting = state.settings[purpose];
+    const setting = (botId ? state.overrides[botId]?.[purpose] : null) ?? state.settings[purpose];
     if (!setting) return undefined;
     const choice = find(purpose, setting, await connections());
     if (!choice?.available)
@@ -418,8 +476,12 @@ export function createDecisionSettings(options: {
       await database.query(
         'CREATE TABLE IF NOT EXISTS decision_settings(owner_id text PRIMARY KEY,revision integer NOT NULL DEFAULT 0,settings jsonb NOT NULL DEFAULT \'{"trust":null,"read_only":null,"approval_reply":null,"access":null}\')',
       );
+      await database.query(
+        "ALTER TABLE decision_settings ADD COLUMN IF NOT EXISTS bot_overrides jsonb NOT NULL DEFAULT '{}'",
+      );
     },
     view,
+    read,
     save,
     resolve,
     testFixture,
@@ -430,12 +492,22 @@ export function createDecisionSettings(options: {
             return reply
               .code(400)
               .send({ error: 'Check the decision settings or fixture selection.' });
-          if (error instanceof DecisionSettingsError)
+          if (
+            error instanceof DecisionSettingsError ||
+            error instanceof BotConfigurationError ||
+            error instanceof BotSetupRequiredError
+          )
             return reply.code(error.statusCode).send({ error: error.message });
           return reply.code(502).send({ error: options.safeError(error) });
         });
-        routes.get('/api/decisions', view);
+        routes.get('/api/decisions', async () => view());
         routes.put('/api/decisions', async (request) => save(request.body));
+        routes.get<{ Params: { id: string } }>('/api/bots/:id/decisions', async (request) =>
+          view(z.uuid().parse(request.params.id)),
+        );
+        routes.put<{ Params: { id: string } }>('/api/bots/:id/decisions', async (request) =>
+          save(request.body, z.uuid().parse(request.params.id)),
+        );
         routes.post('/api/decisions/test', async (request, reply) => {
           const controller = new AbortController();
           const abort = () =>

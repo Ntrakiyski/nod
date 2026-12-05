@@ -19,11 +19,12 @@ import {
   Field,
   Loading,
   Notice,
+  Switch,
 } from '../components/ui';
 import { api, ApiError, errorMessage } from '../lib/api';
 import { guardNavigation } from '../lib/navigation';
 import { usePageData } from '../hooks/use-page-data';
-import './decisions.css';
+import { SettingsProposal } from '../components/settings-proposal';
 
 function identity(value: DecisionSetting | null) {
   if (!value) return 'default';
@@ -44,8 +45,12 @@ function settingsOf(value: DecisionsResponse): DecisionSettings {
   ) as DecisionSettings;
 }
 
-export function Decisions() {
-  const resource = usePageData<DecisionsResponse>('/api/decisions');
+export function Decisions({
+  botId,
+  onDirtyChange,
+}: { botId?: string; onDirtyChange?(dirty: boolean): void } = {}) {
+  const endpoint = botId ? `/api/bots/${botId}/decisions` : '/api/decisions';
+  const resource = usePageData<DecisionsResponse>(endpoint);
   const initialized = useRef(false);
   const [data, setData] = useState<DecisionsResponse | null>(null);
   const [draft, setDraft] = useState<DecisionSettings | null>(null);
@@ -59,20 +64,24 @@ export function Decisions() {
   >({});
   const [testErrors, setTestErrors] = useState<Partial<Record<DecisionPurpose, string>>>({});
   const [exit, setExit] = useState<{ run(): void } | null>(null);
+  const [proposalDirty, setProposalDirty] = useState(false);
   const dirty = Boolean(
     data &&
     draft &&
     data.purposes.some((entry) => identity(entry.saved) !== identity(draft[entry.purpose])),
   );
   const dirtyRef = useRef(dirty);
-  dirtyRef.current = dirty;
+  dirtyRef.current = dirty || proposalDirty || Boolean(busy);
+  useEffect(() => {
+    onDirtyChange?.(dirty || proposalDirty || Boolean(busy));
+  }, [dirty, proposalDirty, busy, onDirtyChange]);
 
   async function load() {
     setBusy('load');
     setError('');
     setSaved(false);
     try {
-      const current = await api<DecisionsResponse>('/api/decisions');
+      const current = await api<DecisionsResponse>(endpoint);
       setData(current);
       resource.update(() => current);
       setDraft(settingsOf(current));
@@ -96,12 +105,14 @@ export function Decisions() {
   }, [resource.data, resource.error, resource.loading]);
   useEffect(
     () =>
-      guardNavigation((_path, run) => {
-        if (!dirtyRef.current) return true;
-        setExit({ run });
-        return false;
-      }),
-    [],
+      botId
+        ? undefined
+        : guardNavigation((_path, run) => {
+            if (!dirtyRef.current) return true;
+            setExit({ run });
+            return false;
+          }),
+    [botId],
   );
   useEffect(() => {
     const unload = (event: BeforeUnloadEvent) => {
@@ -120,7 +131,7 @@ export function Decisions() {
     setError('');
     setSaved(false);
     try {
-      const current = await api<DecisionsResponse>('/api/decisions', {
+      const current = await api<DecisionsResponse>(endpoint, {
         method: 'PUT',
         body: JSON.stringify({ revision: data.revision, settings: draft }),
       });
@@ -165,11 +176,16 @@ export function Decisions() {
           <Button
             variant="outline"
             disabled={Boolean(busy)}
-            onClick={() => (dirty ? setExit({ run: () => void load() }) : void load())}
+            onClick={() =>
+              dirty || proposalDirty ? setExit({ run: () => void load() }) : void load()
+            }
           >
             {busy === 'load' ? 'Reloading…' : 'Reload'}
           </Button>
-          <Button disabled={!dirty || Boolean(busy) || conflict} onClick={() => void save()}>
+          <Button
+            disabled={!dirty || Boolean(busy) || conflict || proposalDirty}
+            onClick={() => void save()}
+          >
             {busy === 'save' ? 'Saving…' : 'Save decisions'}
           </Button>
         </div>
@@ -186,6 +202,13 @@ export function Decisions() {
           normal Trust boundary still apply.
         </p>
       </section>
+      <SettingsProposal
+        surface="decisions"
+        botId={botId}
+        disabled={dirty || Boolean(busy)}
+        onSaved={load}
+        onDirtyChange={setProposalDirty}
+      />
       {error && <Notice>{error}</Notice>}
       {conflict && (
         <Notice kind="info">
@@ -229,7 +252,9 @@ export function Decisions() {
                     {entry.available
                       ? entry.source === 'default'
                         ? 'Default'
-                        : 'Selected'
+                        : entry.source === 'platform'
+                          ? 'Inherited platform'
+                          : 'Selected'
                       : 'Unavailable'}
                   </span>
                 </div>
@@ -238,11 +263,30 @@ export function Decisions() {
                   <strong>{entry.effective}</strong>
                 </div>
                 {entry.reason && <p className="decision-detail">{entry.reason}</p>}
+                <label className="policy-toggle">
+                  <Switch
+                    checked={Boolean(value)}
+                    disabled={Boolean(busy) || conflict || proposalDirty}
+                    onCheckedChange={(enabled) => {
+                      const choice = entry.choices.find((choice) => choice.available);
+                      if (enabled && !choice) {
+                        setError(
+                          'No available evaluator override. Keep inheritance or connect a model in Models.',
+                        );
+                        return;
+                      }
+                      setDraft({ ...draft, [entry.purpose]: enabled ? choice!.setting : null });
+                      setSaved(false);
+                    }}
+                  />
+                  Override {value ? 'on' : 'off'} · off{' '}
+                  {botId ? 'inherits platform routing' : 'restores defaults'}, never skips Trust
+                </label>
                 <Field label={`Evaluator for ${info.name.toLowerCase()}`}>
                   <select
                     className="input"
                     value={identity(value)}
-                    disabled={Boolean(busy) || conflict}
+                    disabled={Boolean(busy) || conflict || proposalDirty}
                     onChange={(event) => {
                       const next =
                         entry.choices.find(
@@ -252,7 +296,9 @@ export function Decisions() {
                       setSaved(false);
                     }}
                   >
-                    <option value="default">Use current default setup</option>
+                    <option value="default">
+                      {botId ? 'Inherit platform evaluator' : 'Use current default setup'}
+                    </option>
                     {value && !selected && (
                       <option value={identity(value)}>
                         Saved evaluator unavailable (retained)
@@ -303,57 +349,60 @@ export function Decisions() {
                   Permission and read checks can use multiple stages; interrupted or incomplete
                   checks do not authorize actions.
                 </p>
-                <details className="decision-sample">
-                  <summary>Try a synthetic protocol sample</summary>
-                  <p>
-                    Uses the saved evaluator and normal ledger billing. Fixed, made-up inputs only:
-                    no app action, confirmation, account access or owner content. These check the
-                    evaluator protocol, not the full production permission context. A matching
-                    answer is not a safety guarantee.
-                  </p>
-                  <div className="decision-test-controls">
-                    <Field label="Sample fixture">
-                      <select
-                        className="input"
-                        value={fixture}
-                        disabled={Boolean(busy)}
-                        onChange={(event) =>
-                          setFixtures({
-                            ...fixtures,
-                            [entry.purpose]: event.target.value as DecisionFixtureId,
-                          })
-                        }
+                {!botId && (
+                  <details className="decision-sample">
+                    <summary>Try a synthetic protocol sample</summary>
+                    <p>
+                      Uses the saved evaluator and normal ledger billing. Fixed, made-up inputs
+                      only: no app action, confirmation, account access or owner content. These
+                      check the evaluator protocol, not the full production permission context. A
+                      matching answer is not a safety guarantee.
+                    </p>
+                    <div className="decision-test-controls">
+                      <Field label="Sample fixture">
+                        <select
+                          className="input"
+                          value={fixture}
+                          disabled={Boolean(busy)}
+                          onChange={(event) =>
+                            setFixtures({
+                              ...fixtures,
+                              [entry.purpose]: event.target.value as DecisionFixtureId,
+                            })
+                          }
+                        >
+                          {samples.map((sample) => (
+                            <option key={sample.id} value={sample.id}>
+                              {sample.name}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                      <Button
+                        variant="outline"
+                        disabled={Boolean(busy) || dirty || !entry.available}
+                        onClick={() => void runTest(entry.purpose, fixture)}
                       >
-                        {samples.map((sample) => (
-                          <option key={sample.id} value={sample.id}>
-                            {sample.name}
-                          </option>
-                        ))}
-                      </select>
-                    </Field>
-                    <Button
-                      variant="outline"
-                      disabled={Boolean(busy) || dirty || !entry.available}
-                      onClick={() => void runTest(entry.purpose, fixture)}
-                    >
-                      {busy === 'test' ? 'Checking…' : 'Run sample (may cost)'}
-                    </Button>
-                  </div>
-                  {dirty && (
-                    <p className="decision-detail">Save or reload your draft before testing.</p>
-                  )}
-                  {result && (
-                    <Notice kind={result.matched ? 'success' : 'info'}>
-                      {result.status === 'no_answer'
-                        ? 'No usable answer.'
-                        : result.matched
-                          ? 'The answer matched this sample.'
-                          : 'The answer did not match this sample.'}{' '}
-                      Completed in {(result.durationMs / 1000).toFixed(1)}s. Costs appear in Usage.
-                    </Notice>
-                  )}
-                  {testErrors[entry.purpose] && <Notice>{testErrors[entry.purpose]}</Notice>}
-                </details>
+                        {busy === 'test' ? 'Checking…' : 'Run sample (may cost)'}
+                      </Button>
+                    </div>
+                    {dirty && (
+                      <p className="decision-detail">Save or reload your draft before testing.</p>
+                    )}
+                    {result && (
+                      <Notice kind={result.matched ? 'success' : 'info'}>
+                        {result.status === 'no_answer'
+                          ? 'No usable answer.'
+                          : result.matched
+                            ? 'The answer matched this sample.'
+                            : 'The answer did not match this sample.'}{' '}
+                        Completed in {(result.durationMs / 1000).toFixed(1)}s. Costs appear in
+                        Usage.
+                      </Notice>
+                    )}
+                    {testErrors[entry.purpose] && <Notice>{testErrors[entry.purpose]}</Notice>}
+                  </details>
+                )}
               </section>
             );
           })}

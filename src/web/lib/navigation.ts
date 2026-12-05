@@ -23,15 +23,28 @@ export const sidebarItems = [
 ] as const;
 
 type NavigationGuard = (path: string, proceed: () => void) => boolean;
-let navigationGuard: NavigationGuard | null = null;
+const navigationGuards = new Set<NavigationGuard>();
 let committedNavigation = false;
 const historyObservers = new WeakMap<History, { listeners: Set<() => void>; stop(): void }>();
 
 export function guardNavigation(guard: NavigationGuard) {
-  navigationGuard = guard;
+  navigationGuards.add(guard);
   return () => {
-    if (navigationGuard === guard) navigationGuard = null;
+    navigationGuards.delete(guard);
   };
+}
+
+function checkNavigation(path: string, proceed: () => void) {
+  const guards = [...navigationGuards];
+  const check = (index: number): boolean => {
+    if (index === guards.length) return true;
+    return (
+      guards[index](path, () => {
+        if (check(index + 1)) proceed();
+      }) && check(index + 1)
+    );
+  };
+  return check(0);
 }
 
 function navigationIndex() {
@@ -113,14 +126,14 @@ export function subscribeNavigation(listener: () => void) {
       restoring = false;
       return;
     }
-    if (!accepted && !committedNavigation && next !== current && navigationGuard) {
+    if (!accepted && !committedNavigation && next !== current && navigationGuards.size) {
       const distance = nextIndex - index;
       const proceed = () => {
         accepted = true;
         if (distance) window.history.go(distance);
         else replaceNavigation(next);
       };
-      if (!navigationGuard(next, proceed)) {
+      if (!checkNavigation(next, proceed)) {
         if (distance) {
           restoring = true;
           window.history.go(-distance);
@@ -154,7 +167,7 @@ export function navigate(path: string) {
     window.dispatchEvent(new PopStateEvent('popstate'));
     committedNavigation = false;
   };
-  if (!navigationGuard || navigationGuard(path, proceed)) proceed();
+  if (checkNavigation(path, proceed)) proceed();
 }
 
 export function isEditingTarget(target: EventTarget | null): boolean {

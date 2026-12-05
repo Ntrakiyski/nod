@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { Bot, BotToolAccess } from '../../shared/bots';
 import type { Connection, McpToolSummary } from '../../shared/contracts';
 import { usePageData } from '../hooks/use-page-data';
@@ -77,7 +77,15 @@ function ToolSelection({
   );
 }
 
-function AccessEditor({ bot, onSaved }: { bot: Bot; onSaved(): void }) {
+function AccessEditor({
+  bot,
+  onSaved,
+  onDirtyChange,
+}: {
+  bot: Bot;
+  onSaved(): void;
+  onDirtyChange?(dirty: boolean): void;
+}) {
   const {
     data: accounts,
     error: inventoryError,
@@ -85,9 +93,13 @@ function AccessEditor({ bot, onSaved }: { bot: Bot; onSaved(): void }) {
     refresh,
   } = usePageData<Connection[]>('/api/apps');
   const [policy, setPolicy] = useState<BotToolAccess>(bot.toolAccess);
+  const [baseline, setBaseline] = useState(bot.toolAccess);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [saved, setSaved] = useState(false);
+  useEffect(() => {
+    onDirtyChange?.(busy || JSON.stringify(policy) !== JSON.stringify(baseline));
+  }, [busy, policy, baseline, onDirtyChange]);
   const grants = policy.mode === 'selected' ? policy.grants : [];
   const targets = (accounts ?? []).flatMap<Grant & { label: string; url: string }>((account) => {
     if (!account.connectionId || account.savedLogin) return [];
@@ -133,6 +145,7 @@ function AccessEditor({ bot, onSaved }: { bot: Bot; onSaved(): void }) {
         body: JSON.stringify(policy),
       });
       setSaved(true);
+      setBaseline(policy);
       onSaved();
     } catch (cause) {
       setError(errorMessage(cause));
@@ -249,12 +262,26 @@ function AccessEditor({ bot, onSaved }: { bot: Bot; onSaved(): void }) {
   );
 }
 
-export function BotToolAccessSettings({ bot, onSaved }: { bot: Bot; onSaved(): void }) {
+export function BotToolAccessSettings({
+  bot,
+  onSaved,
+  onDirtyChange,
+}: {
+  bot: Bot;
+  onSaved(): void;
+  onDirtyChange?(dirty: boolean): void;
+}) {
   const [open, setOpen] = useState(false);
   return (
-    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <details
+      onToggle={(event) => {
+        if (event.currentTarget.open) setOpen(true);
+      }}
+    >
       <summary>Tool access</summary>
-      {open && <AccessEditor key={bot.id} bot={bot} onSaved={onSaved} />}
+      {open && (
+        <AccessEditor key={bot.id} bot={bot} onSaved={onSaved} onDirtyChange={onDirtyChange} />
+      )}
     </details>
   );
 }

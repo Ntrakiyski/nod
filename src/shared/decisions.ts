@@ -75,7 +75,8 @@ export interface DecisionChoice {
 export interface DecisionPurposeView {
   purpose: DecisionPurpose;
   saved: DecisionSetting | null;
-  source: 'default' | 'explicit';
+  source: 'default' | 'explicit' | 'platform';
+  inherited?: DecisionSetting | null;
   effective: string;
   available: boolean;
   reason?: string;
@@ -86,6 +87,7 @@ export interface DecisionPurposeView {
 
 export interface DecisionsResponse {
   revision: number;
+  botId?: string;
   purposes: DecisionPurposeView[];
 }
 

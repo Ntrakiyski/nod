@@ -4651,6 +4651,47 @@ test('feedback redaction checks original text and structure before masking', asy
   const keyHeader = ['-----BEGIN', 'PRIVATE', 'KEY-----'].join(' ');
   const keyFooter = ['-----END', 'PRIVATE', 'KEY-----'].join(' ');
   const cases: Probe[] = [
+    {
+      id: 'settings-proposal-private-input',
+      input: {
+        ownerClauses: [{ index: 0, text: opaque }],
+        proposal: {
+          text: 'PrivateSetupInstruction',
+          clauses: [{ interpretation: 'PrivateSetupInterpretation' }],
+        },
+        status: 429,
+      },
+      privateParts: [opaque, 'PrivateSetupInstruction', 'PrivateSetupInterpretation'],
+      kept: ['429'],
+    },
+    {
+      id: 'reviewed-email-envelope',
+      input: {
+        status: 202,
+        email: {
+          body: opaque,
+          subject: 'PrivateMailSubject',
+          attachments: [
+            { name: 'PrivateAttachment.bin', contentBytes: 'UHJpdmF0ZUF0dGFjaG1lbnQ=' },
+          ],
+          sourceReferences: ['PrivateSourceMessage'],
+        },
+      },
+      privateParts: [
+        opaque,
+        'PrivateMailSubject',
+        'PrivateAttachment',
+        'UHJpdmF0ZUF0dGFjaG1lbnQ=',
+        'PrivateSourceMessage',
+      ],
+      kept: ['202'],
+    },
+    {
+      id: 'reviewed-email-log-json',
+      input: `Outlook response ${JSON.stringify({ body: opaque, subject: 'PrivateMailSubject', attachments: [{ contentBytes: 'UHJpdmF0ZUF0dGFjaG1lbnQ=' }], status: 403 })}`,
+      privateParts: [opaque, 'PrivateMailSubject', 'UHJpdmF0ZUF0dGFjaG1lbnQ='],
+      kept: ['403'],
+    },
     { id: 'path-control', input: path, privateParts: ['Synthetic Owner', 'PrivateLedger'] },
     {
       id: 'path-slash-secret',
@@ -10749,6 +10790,13 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         second();
         assert.equal(window.history.pushState, originalPush);
         assert.equal(window.history.replaceState, originalReplace);
+        let firstProceed, secondProceed;
+        const firstGuard=guardNavigation((_path,next)=>{firstProceed=next;return false;});
+        const secondGuard=guardNavigation((_path,next)=>{secondProceed=next;return false;});
+        navigate('/policies');assert.equal(window.location.pathname,'/settings');
+        firstProceed();assert(secondProceed);assert.equal(window.location.pathname,'/settings');
+        secondProceed();assert.equal(window.location.pathname,'/policies');
+        firstGuard();secondGuard();
       } finally {
         clearGuard();
         unsubscribe();

@@ -58,6 +58,14 @@ import { logFailure } from './failure-log.ts';
 import { isLocalFilesAction, type LocalFiles } from './local-files.ts';
 import { BotToolAccessError, botToolAllowed, createBotToolAccess } from './bot-tool-access.ts';
 import { PolicyError } from './policies.ts';
+import { outlookEmailTools, outlookToolkitVersion, type ReviewedEmail } from '../shared/email.ts';
+import {
+  assertReviewedEmail,
+  EmailApprovalError,
+  literalEmailArguments,
+  prepareReviewedEmail,
+} from './email-approval.ts';
+import { assertBotReady } from './bot-configuration.ts';
 
 const unverifiedAccount =
   "Nod can't confirm this is the same account, so it can't reconnect it in place. Connect the app again as a new connection; the old one stays in Apps until you remove it.";
@@ -917,6 +925,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
             row.provider_id,
             row.configuration_id,
             row.watch_revision,
+            row.account_email,
           ])
         : undefined;
     return options.discovered?.binding(connectionId, client);
@@ -1688,6 +1697,53 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
     return bytes;
   }
 
+  async function assertEmailTurn(turn: TurnRef | undefined, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (!turn)
+      throw new EmailApprovalError(
+        'An Outlook send needs an owned running turn. Nothing was sent.',
+      );
+    await assertBotReady(pool, configuredOwner, turn.turnId);
+    const current = (
+      await pool.query<{ status: string; expired: boolean }>(
+        'SELECT status,(lease_expires_at IS NOT NULL AND lease_expires_at<=now()) AS expired FROM turns WHERE id=$1 AND owner_id=$2 AND thread_id=$3',
+        [turn.turnId, configuredOwner, turn.threadId],
+      )
+    ).rows[0];
+    if (!current || current.status !== 'running' || current.expired)
+      throw new EmailApprovalError(
+        'This Outlook sending turn stopped or its lease expired. Nothing was sent.',
+      );
+  }
+
+  async function emailProposal(
+    args: Record<string, unknown>,
+    turn: TurnRef,
+    signal?: AbortSignal,
+  ): Promise<ReviewedEmail> {
+    await assertEmailTurn(turn, signal);
+    const prepared = await prepare(configuredOwner, 'OUTLOOK_SEND_EMAIL', args, turn, signal, true);
+    const row = await selectConnection(configuredOwner, 'outlook', String(prepared.connectionId));
+    const accountBinding = await binding(row.id);
+    if (!accountBinding || !row.account_email)
+      throw new EmailApprovalError(
+        'The Outlook sending account has no verified identity. Nothing was sent.',
+      );
+    return withAccountSession(configuredOwner, [row], signal, async (session) => {
+      const proposal = prepareReviewedEmail(
+        prepared,
+        { connectionId: row.id, binding: accountBinding, identity: row.account_email! },
+        session.email,
+      );
+      await assertEmailTurn(turn, signal);
+      if ((await binding(row.id)) !== accountBinding)
+        throw new EmailApprovalError(
+          'The selected Outlook account changed during review. Nothing was sent.',
+        );
+      return proposal;
+    });
+  }
+
   async function executeApproved(
     ownerId: string,
     action: string,
@@ -1697,6 +1753,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
     expectedBinding?: string,
     beforeDispatch?: () => Promise<void>,
     confirmed = false,
+    reviewedEmail?: unknown,
   ) {
     await assertToolAccess(ownerId, action, args, turn);
     await options.policy?.(turn, action, args, true, confirmed);
@@ -1727,14 +1784,10 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
       assertOwner(ownerId);
       if (!options.discovered)
         throw new IntegrationError('Discovered connections are unavailable.', 503);
-      return options.discovered.execute(
-        action,
-        args,
-        turn,
-        signal,
-        expectedBinding,
-        () => options.policy?.(turn, action, args, true, confirmed) ?? Promise.resolve(),
-      );
+      return options.discovered.execute(action, args, turn, signal, expectedBinding, async () => {
+        await options.policy?.(turn, action, args, true, confirmed);
+        await beforeDispatch?.();
+      });
     }
     assertOwner(ownerId);
     let known: ConnectionRow | undefined;
@@ -1765,6 +1818,76 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
             await assertToolAccess(ownerId, action, args, turn);
             await options.policy?.(turn, action, args, true, confirmed);
             signal?.throwIfAborted();
+            if (action === 'OUTLOOK_SEND_EMAIL') {
+              await assertEmailTurn(turn, signal);
+              if (!session.email || !row.account_email)
+                throw new EmailApprovalError(
+                  'This provider cannot send a version-bound Outlook message from a verified account. Nothing was sent.',
+                );
+              const accountBinding = await binding(row.id);
+              if (
+                !accountBinding ||
+                (expectedBinding !== undefined && expectedBinding !== accountBinding)
+              )
+                throw new EmailApprovalError(
+                  'The selected Outlook sending account changed. Nothing was sent.',
+                );
+              const input = literalEmailArguments({ ...args, connectionId: row.id });
+              const email = prepareReviewedEmail(
+                input,
+                { connectionId: row.id, binding: accountBinding, identity: row.account_email },
+                session.email,
+              );
+              if (confirmed || reviewedEmail !== undefined)
+                assertReviewedEmail(reviewedEmail, email);
+              const attachments = input.attachment
+                ? [
+                    {
+                      name: email.attachments[0].name,
+                      mimeType: input.attachment.mimeType,
+                      bytes: await workspaceBytes(turn, input.attachment, signal),
+                    },
+                  ]
+                : [];
+              if (beforeDispatch) await beforeDispatch();
+              await assertEmailTurn(turn, signal);
+              await assertToolAccess(ownerId, action, input, turn);
+              await options.policy?.(turn, action, input, true, confirmed);
+              if ((await binding(row.id)) !== accountBinding)
+                throw new EmailApprovalError(
+                  'The Outlook sending account changed before dispatch. Nothing was sent.',
+                );
+              signal?.throwIfAborted();
+              dispatched = true;
+              return session.email.send(
+                {
+                  to: email.to,
+                  cc: email.cc,
+                  bcc: email.bcc,
+                  subject: email.subject,
+                  body: email.body,
+                  format: email.format,
+                  saveToSentItems: email.saveToSentItems,
+                  attachments,
+                },
+                row.account_id!,
+                signal,
+              );
+            }
+            if ((outlookEmailTools as readonly string[]).includes(action)) {
+              if (!session.executeVersioned)
+                throw new EmailApprovalError(
+                  'This provider cannot bind the supported Outlook read or draft tool version. No request was sent.',
+                );
+              dispatched = true;
+              return session.executeVersioned(
+                action,
+                providerArgs,
+                outlookToolkitVersion,
+                row.account_id!,
+                signal,
+              );
+            }
             dispatched = true;
             return session.execute(action, providerArgs, row.account_id!, signal);
           });
@@ -1773,7 +1896,12 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
         signal,
       );
     } catch (error) {
-      if (error instanceof BotToolAccessError || error instanceof PolicyError) throw error;
+      if (
+        error instanceof BotToolAccessError ||
+        error instanceof PolicyError ||
+        error instanceof EmailApprovalError
+      )
+        throw error;
       const failed =
         error instanceof IntegrationError
           ? error
@@ -2056,7 +2184,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
           signal?.throwIfAborted();
           return bytes;
         };
-        if (pin)
+        if (pin || action === 'OUTLOOK_SEND_EMAIL')
           return { ...((await pinWorkspaceFiles(args, load)) as object), connectionId: row.id };
         args = (await withAccountSession(ownerId, [row], signal, async (session) => {
           if (!session.upload) throw new IntegrationError('This app provider cannot upload files.');
@@ -3097,6 +3225,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
   }
 
   return {
+    emailProposal,
     registerRoutes,
     abandonSetup,
     resumeWritingStyle,

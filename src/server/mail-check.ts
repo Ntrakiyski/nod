@@ -92,7 +92,7 @@ export function createMailCheck({
       })();
     });
   }
-  return async (emails, signal) => {
+  return async (emails, signal, context) => {
     const stopped = 'the read was stopped before its check finished';
     if (!emails.length) return [];
     if (signal?.aborted) return emails.map(() => stopped);
@@ -108,7 +108,7 @@ export function createMailCheck({
           return 'no model is available for the check';
         try {
           const result = await request(async (stop) => {
-            const selected = await resolve?.('access');
+            const selected = await resolve?.('access', context);
             stop.throwIfAborted();
             if (selected)
               return selected.decisions
@@ -121,6 +121,8 @@ export function createMailCheck({
                     input,
                     stop,
                     accessQuestion,
+                    undefined,
+                    context,
                   );
             return decision
               ? decision.check(

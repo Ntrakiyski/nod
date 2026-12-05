@@ -212,6 +212,87 @@ async function call(tools: Map<string, AgentTool>, name: string, args: Record<st
   return tools.get(name)!.execute(args);
 }
 
+test('the execution gate refuses runtime startup and every tool, including native workspace commands', async () => {
+  let providerCalls = 0;
+  const refuse = () => {
+    throw Object.assign(new Error('Synthetic pending setup.'), { notRun: true });
+  };
+  await assert.rejects(
+    fixture(
+      async () => {
+        providerCalls++;
+      },
+      { assertCapability: async () => refuse() },
+    ),
+    /pending setup/,
+  );
+  assert.equal(providerCalls, 0);
+  let pending = false;
+  const blocked: string[] = [];
+  await fixture(
+    async (tools, _emit, options) => {
+      pending = true;
+      for (const name of [
+        'browser',
+        'browser_run',
+        'computer',
+        'files',
+        'sign_in',
+        'pay',
+        'apps',
+        'manage_apps',
+        'memory',
+        'bot',
+        'task',
+        'delegate',
+        'share_file',
+      ]) {
+        const tool = tools.get(name);
+        assert.ok(tool, name);
+        await assert.rejects(tool.execute({}), /pending setup/);
+        blocked.push(name);
+      }
+      await assert.rejects(
+        options.runTool!('bash', {}, async () => {
+          providerCalls++;
+          return { content: [] };
+        }),
+        /pending setup/,
+      );
+      await assert.rejects(options.workspace.exec('pwd'), /pending setup/);
+    },
+    {
+      assertCapability: async () => {
+        if (pending) refuse();
+      },
+      localFiles: true,
+      computerUse: true,
+      task: async () => {
+        providerCalls++;
+        return {};
+      },
+      publish: async () => {
+        providerCalls++;
+        throw new Error('Unexpected publish.');
+      },
+    },
+    {
+      workspace: fakeWorkspace({
+        open: () => ({
+          path: '/fixture/workspace',
+          instructions: '',
+          exec: async () => {
+            providerCalls++;
+            return { exitCode: 0 };
+          },
+        }),
+      }),
+    },
+  );
+  assert.equal(blocked.length, 13);
+  assert.equal(providerCalls, 0);
+});
+
 test('first-turn context excludes connected-account identity and preserves owner words', async () => {
   const accountName = 'Synthetic shared mailbox';
   const accountEmail = 'shared@example.test';

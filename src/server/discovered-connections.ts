@@ -217,6 +217,11 @@ export async function createDiscoveredConnections(
     resumeConnection?: (turnId: string, service: string) => Promise<boolean>;
     local?: (origin: string) => { transport: DiscoveredTransport; oauth: DiscoveredOAuth };
     refresh?: () => void;
+    policy?: (
+      turn: TurnRef | undefined,
+      action: string,
+      args: Record<string, unknown>,
+    ) => Promise<void>;
   },
 ) {
   const owner = options.ownerId;
@@ -1703,6 +1708,7 @@ export async function createDiscoveredConnections(
     const checkAccess = () =>
       toolAccess.assert(turn?.turnId, row.id, path.id, call.kind === 'mcp' ? call.tool : undefined);
     await checkAccess();
+    await options.policy?.(turn, action, args);
     await beforeDispatch?.();
     let token: string | undefined;
     const secrets: string[] = [];
@@ -1727,6 +1733,7 @@ export async function createDiscoveredConnections(
           await assertBinding(row, expectedBinding);
           await checkAccess();
           signal?.throwIfAborted();
+          await options.policy?.(turn, action, args);
           await beforeDispatch?.();
           secrets.push(token);
           const environment =

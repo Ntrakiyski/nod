@@ -21,6 +21,8 @@ import {
 import { lockThread, withTurnLock, type TurnRef } from './thread.ts';
 import { transaction } from './transaction.ts';
 import type { createTrust } from './trust.ts';
+import { assertReviewedEmail, EmailApprovalError } from './email-approval.ts';
+import type { ReviewedEmail } from '../shared/email.ts';
 
 type TrustService = ReturnType<typeof createTrust>;
 type IntegrationsService = Awaited<ReturnType<typeof createIntegrations>>;
@@ -121,12 +123,26 @@ export function createApprovalTargetVerifier(options: {
   ): Promise<{
     verifiedBinding?: string;
     validateCalendar?: () => Promise<void>;
+    verifiedEmail?: ReviewedEmail;
   }> {
     const turnLock = provenance.signal
       ? { turnId: provenance.turnId, signal: provenance.signal }
       : provenance.turnId;
     const savedBinding = provenance.details?.verifiedBinding;
     const verifiedBinding = typeof savedBinding === 'string' ? savedBinding : undefined;
+    let verifiedEmail: ReviewedEmail | undefined;
+    if (action === 'OUTLOOK_SEND_EMAIL') {
+      verifiedEmail = await integrations.emailProposal(
+        args,
+        { threadId: provenance.threadId, turnId: provenance.turnId },
+        provenance.signal,
+      );
+      assertReviewedEmail(provenance.details?.email, verifiedEmail);
+      if (verifiedBinding !== verifiedEmail.account.binding)
+        throw new EmailApprovalError(
+          'The confirmed Outlook account binding changed. Nothing was sent.',
+        );
+    }
     if ((action === 'CONNECTED_HTTP' || action === 'CONNECTED_MCP_CALL') && !verifiedBinding)
       throw Object.assign(
         new Error(
@@ -313,6 +329,7 @@ export function createApprovalTargetVerifier(options: {
     return {
       verifiedBinding:
         action === 'GMAIL_DELETE_MESSAGE' ||
+        action === 'OUTLOOK_SEND_EMAIL' ||
         action === 'GMAIL_DELETE_DRAFT' ||
         action === 'CONNECTED_MCP_CALL' ||
         action === 'CONNECTED_HTTP' ||
@@ -320,6 +337,7 @@ export function createApprovalTargetVerifier(options: {
           ? verifiedBinding
           : undefined,
       validateCalendar,
+      verifiedEmail,
     };
   }
 
@@ -336,9 +354,18 @@ export function createApprovalTargetVerifier(options: {
     let targetBinding: string | undefined;
     let verifiedCalendarRevision: string | undefined;
     let verifiedInstructionRevision: InstructionRevision | undefined;
+    let email: ReviewedEmail | undefined;
 
     const prepareConfirmation = async () => {
       const { turn, action, prepared, verdict, readWork, signal } = params;
+      if (action === 'OUTLOOK_SEND_EMAIL') {
+        if ((await turnOrigin(turn.turnId))?.channel !== 'web')
+          throw new EmailApprovalError(
+            'Open Nod on the web or desktop to review the complete Outlook message privately. Nothing was sent.',
+          );
+        email = await integrations.emailProposal(prepared, turn, signal);
+        targetBinding = email.account.binding;
+      }
       connected ??=
         action === 'CONNECTED_MCP_CALL'
           ? await discovered.approvalDetails(action, prepared, signal)
@@ -467,6 +494,7 @@ export function createApprovalTargetVerifier(options: {
         ...(verifiedCalendarRevision ? { verifiedCalendarRevision } : {}),
         ...(verifiedInstructionRevision ? { verifiedInstructionRevision } : {}),
         ...(verifiedDraftMessageId ? { verifiedDraftMessageId } : {}),
+        ...(email ? { email } : {}),
       };
     };
 

@@ -9,6 +9,7 @@ import {
   type PolicyResult,
   type PolicyRule,
   type PolicySettings,
+  type ScopedPolicySettings,
 } from '../../shared/policies';
 import { Plus } from '../components/icons';
 import {
@@ -26,7 +27,8 @@ import {
 import { usePageData } from '../hooks/use-page-data';
 import { api, ApiError, errorMessage, post } from '../lib/api';
 import { guardNavigation } from '../lib/navigation';
-import './policies.css';
+import { SettingsProposal } from '../components/settings-proposal';
+import { outlookEmailAdapter } from '../../shared/email';
 
 const effects = { allow: 'Normal Trust', ask: 'Ask every time', deny: 'Deny' } as const;
 const templates = [
@@ -43,7 +45,7 @@ function normalizedDescriptor(value: PolicyDescriptor): PolicyDescriptor {
 
 function normalizedSettings(value: PolicySettings): PolicySettings {
   return {
-    ...value,
+    revision: value.revision,
     rules: value.rules.map((rule) => ({ ...rule, match: normalizedDescriptor(rule.match) })),
   };
 }
@@ -160,8 +162,12 @@ function BotScope({
   );
 }
 
-export function Policies() {
-  const settings = usePageData<PolicySettings>('/api/policies');
+export function Policies({
+  botId,
+  onDirtyChange,
+}: { botId?: string; onDirtyChange?(dirty: boolean): void } = {}) {
+  const endpoint = botId ? `/api/bots/${botId}/policies` : '/api/policies';
+  const settings = usePageData<PolicySettings | ScopedPolicySettings>(endpoint);
   const inventory = usePageData<AppState>('/api/state');
   const bots = inventory.data?.bots ?? [];
   const apps = usePageData<Connection[]>('/api/apps');
@@ -173,16 +179,21 @@ export function Policies() {
   const [conflict, setConflict] = useState(false);
   const [saved, setSaved] = useState(false);
   const [template, setTemplate] = useState(0);
+  const [emailAccount, setEmailAccount] = useState('');
   const [test, setTest] = useState<PolicyDescriptor>({ action: 'NOD_browser' });
   const [testBot, setTestBot] = useState<string>();
   const [preview, setPreview] = useState<PolicyResult & { executes: false }>();
   const [previewError, setPreviewError] = useState('');
   const [previewing, setPreviewing] = useState(false);
   const [exit, setExit] = useState<{ run(): void }>();
+  const [proposalDirty, setProposalDirty] = useState(false);
   const dirty = Boolean(draft && JSON.stringify(draft) !== JSON.stringify(baseline));
   const busy = saving || reloading;
-  const current = useRef({ dirty, busy });
-  current.current = { dirty, busy };
+  const current = useRef({ dirty: dirty || proposalDirty, busy });
+  current.current = { dirty: dirty || proposalDirty, busy };
+  useEffect(() => {
+    onDirtyChange?.(dirty || proposalDirty || busy);
+  }, [dirty, proposalDirty, busy, onDirtyChange]);
   const previewVersion = useRef(0);
   const connections = (apps.data ?? []).filter((connection) => connection.connectionId);
   useEffect(() => {
@@ -193,12 +204,14 @@ export function Policies() {
   }, [settings.data, draft]);
   useEffect(
     () =>
-      guardNavigation((_path, proceed) => {
-        if (!current.current.dirty && !current.current.busy) return true;
-        setExit({ run: proceed });
-        return false;
-      }),
-    [],
+      botId
+        ? undefined
+        : guardNavigation((_path, proceed) => {
+            if (!current.current.dirty && !current.current.busy) return true;
+            setExit({ run: proceed });
+            return false;
+          }),
+    [botId],
   );
   useEffect(() => {
     const unload = (event: BeforeUnloadEvent) => {
@@ -227,7 +240,7 @@ export function Policies() {
   async function reload() {
     setReloading(true);
     try {
-      const next = await api<PolicySettings>('/api/policies');
+      const next = await api<PolicySettings | ScopedPolicySettings>(endpoint);
       settings.update(() => next);
       setDraft(next);
       setBaseline(next);
@@ -250,7 +263,7 @@ export function Policies() {
     setSaving(true);
     setSaveError('');
     try {
-      const next = await api<PolicySettings>('/api/policies', {
+      const next = await api<PolicySettings | ScopedPolicySettings>(endpoint, {
         method: 'PUT',
         body: JSON.stringify(valid.data),
       });
@@ -303,11 +316,16 @@ export function Policies() {
           <Button
             variant="outline"
             disabled={busy}
-            onClick={() => (dirty ? setExit({ run: () => void reload() }) : void reload())}
+            onClick={() =>
+              dirty || proposalDirty ? setExit({ run: () => void reload() }) : void reload()
+            }
           >
             {reloading ? 'Reloading…' : 'Reload'}
           </Button>
-          <Button disabled={!dirty || busy || conflict} onClick={() => void save()}>
+          <Button
+            disabled={!dirty || busy || conflict || proposalDirty}
+            onClick={() => void save()}
+          >
             {saving ? 'Saving…' : 'Save policies'}
           </Button>
         </div>
@@ -328,6 +346,29 @@ export function Policies() {
           disabled tool.
         </p>
       </section>
+      <SettingsProposal
+        surface="policies"
+        botId={botId}
+        disabled={dirty || busy}
+        onSaved={reload}
+        onDirtyChange={setProposalDirty}
+      />
+      {botId && settings.data && 'inherited' in settings.data && (
+        <section className="policy-explanation" aria-label="Locked platform policies">
+          <h2>Inherited platform restrictions · locked</h2>
+          <p>Only platform settings can change these. This bot cannot weaken them.</p>
+          {settings.data.inherited.map((rule) => (
+            <p key={rule.id}>
+              <strong>{rule.name}</strong> ·{' '}
+              {rule.enabled ? effects[rule.effect] : 'Disabled at platform'} ·{' '}
+              {rule.emailProtection ? 'Reviewed Outlook protection' : rule.match.action}
+            </p>
+          ))}
+          {!settings.data.inherited.length && (
+            <p>No inherited policies. Normal Trust still applies.</p>
+          )}
+        </section>
+      )}
       {settings.error && <Notice>{settings.error}</Notice>}
       {(inventory.error || apps.error) && (
         <Notice>
@@ -352,6 +393,20 @@ export function Policies() {
         </Notice>
       )}
       {saved && <Notice kind="success">Policies saved.</Notice>}
+      {dirty && baseline && (
+        <Notice kind="info">
+          Not saved.{' '}
+          {baseline.rules
+            .filter(
+              (rule) =>
+                rule.enabled && !draft?.rules.some((next) => next.id === rule.id && next.enabled),
+            )
+            .map((rule) => rule.name)
+            .join(', ') || 'Policy edits'}{' '}
+          will change after explicit save. Disabling or removing a restriction stops that rule from
+          protecting matching actions; inherited Deny and normal Trust remain.
+        </Notice>
+      )}
       {draft && settings.data && settings.data.revision !== draft.revision && !conflict && (
         <Notice kind="info">
           Saved policies changed elsewhere. Your draft has not been replaced. Reload to use the
@@ -368,7 +423,52 @@ export function Policies() {
         )
       ) : (
         <>
-          <fieldset className="policy-editor" disabled={busy}>
+          <fieldset className="policy-editor" disabled={busy || proposalDirty}>
+            <h2>{botId ? 'This bot’s additional restrictions' : 'Protection presets'}</h2>
+            <Field label="Account for reviewed Outlook protection">
+              <select
+                className="input"
+                value={emailAccount}
+                onChange={(event) => setEmailAccount(event.target.value)}
+              >
+                <option value="">Choose an existing Outlook account</option>
+                {connections
+                  .filter((account) => account.slug === 'outlook' && account.accountEmail)
+                  .map((account) => (
+                    <option key={account.connectionId} value={account.connectionId}>
+                      {account.name} · {account.accountEmail}
+                    </option>
+                  ))}
+              </select>
+            </Field>
+            <Button
+              variant="outline"
+              disabled={!emailAccount}
+              onClick={() =>
+                change({
+                  ...draft,
+                  rules: [
+                    ...draft.rules,
+                    {
+                      id: crypto.randomUUID(),
+                      name: 'Prepare messages; review every send',
+                      enabled: true,
+                      effect: 'ask',
+                      ...(botId ? { botId } : {}),
+                      match: { action: '*', connectionId: emailAccount },
+                      emailProtection: outlookEmailAdapter,
+                    },
+                  ],
+                })
+              }
+            >
+              Draft reviewed Outlook preset
+            </Button>
+            <p>
+              Finite reads/drafts; full approval for literal new-message sends. Unknown, mutable-ID
+              and raw bypass routes are denied. No account connection, tool grant or email send is
+              performed here.
+            </p>
             <div className="policy-toolbar">
               <Field label="Start with a template">
                 <select
@@ -397,6 +497,7 @@ export function Policies() {
                         name: entry.name,
                         effect: entry.effect,
                         enabled: true,
+                        ...(botId ? { botId } : {}),
                         match: { action: entry.action },
                       },
                     ],
@@ -457,6 +558,7 @@ export function Policies() {
                     <select
                       className="input"
                       value={rule.effect}
+                      disabled={Boolean(rule.emailProtection)}
                       onChange={(event) =>
                         edit({ ...rule, effect: event.target.value as PolicyRule['effect'] })
                       }
@@ -468,97 +570,111 @@ export function Policies() {
                       ))}
                     </select>
                   </Field>
-                  <BotScope
-                    value={rule.botId}
-                    bots={bots}
-                    onChange={(botId) => edit({ ...rule, botId })}
-                  />
-                </div>
-                <details className="policy-advanced" open={!rule.match.action || undefined}>
-                  <summary>
-                    Action and optional filters ·{' '}
-                    <code>{rule.match.action || 'Action required'}</code>
-                  </summary>
-                  <Field
-                    label="Action identifier"
-                    hint="Exact action or method (NOD_browser), trailing prefix wildcard (NOD_*), or * for all actions. Case-sensitive, not semantic outcome matching."
-                  >
-                    <Input
-                      value={rule.match.action}
-                      maxLength={200}
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      onChange={(event) =>
-                        edit({ ...rule, match: { ...rule.match, action: event.target.value } })
-                      }
+                  {!botId && (
+                    <BotScope
+                      value={rule.botId}
+                      bots={bots}
+                      onChange={(botId) => edit({ ...rule, botId })}
                     />
-                  </Field>
-                  <ScopeFields
-                    value={rule.match}
-                    connections={connections}
-                    onChange={(match) => edit({ ...rule, match })}
-                  />
-                </details>
+                  )}
+                </div>
+                {rule.emailProtection ? (
+                  <p>
+                    Reviewed Outlook preset · finite reads/drafts, complete approval for literal
+                    sends; unknown and mutable-ID routes denied. Disable/remove only by explicit
+                    save.
+                  </p>
+                ) : (
+                  <details className="policy-advanced" open={!rule.match.action || undefined}>
+                    <summary>
+                      Action and optional filters ·{' '}
+                      <code>{rule.match.action || 'Action required'}</code>
+                    </summary>
+                    <Field
+                      label="Action identifier"
+                      hint="Exact action or method (NOD_browser), trailing prefix wildcard (NOD_*), or * for all actions. Case-sensitive, not semantic outcome matching."
+                    >
+                      <Input
+                        value={rule.match.action}
+                        maxLength={200}
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        onChange={(event) =>
+                          edit({ ...rule, match: { ...rule.match, action: event.target.value } })
+                        }
+                      />
+                    </Field>
+                    <ScopeFields
+                      value={rule.match}
+                      connections={connections}
+                      onChange={(match) => edit({ ...rule, match })}
+                    />
+                  </details>
+                )}
               </section>
             ))}
           </fieldset>
-          <section className="policy-preview" aria-labelledby="policy-preview-title">
-            <h2 id="policy-preview-title">Preview this draft</h2>
-            <p className="policy-note">
-              Test a synthetic action descriptor. This only matches rules: no model, app, browser or
-              action is run, and nothing is saved. It does not predict the final Trust decision.
-            </p>
-            <div className="policy-grid">
-              <Field label="Test action" hint="One concrete action, without wildcards.">
-                <Input
-                  value={test.action}
-                  maxLength={200}
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  onChange={(event) => setTest({ ...test, action: event.target.value })}
-                />
-              </Field>
-              <BotScope preview value={testBot} bots={bots} onChange={setTestBot} />
-            </div>
-            <details className="policy-advanced">
-              <summary>Optional test filters</summary>
-              <ScopeFields value={test} connections={connections} onChange={setTest} />
-            </details>
-            <Button
-              variant="outline"
-              disabled={previewing || busy}
-              onClick={() => void runPreview()}
-            >
-              {previewing ? 'Checking…' : 'Preview draft'}
-            </Button>
-            {previewError && <Notice>{previewError}</Notice>}
-            {preview && (
-              <Notice kind="info">
-                <strong>{effects[preview.effect]}</strong>
-                {preview.ruleIds.length ? (
-                  <span>
-                    {' '}
-                    · Matching winning policies:{' '}
-                    {preview.ruleIds
-                      .map(
-                        (id) =>
-                          draft.rules.find((rule) => rule.id === id)?.name ?? 'Unavailable policy',
-                      )
-                      .join(', ')}
-                    .
-                  </span>
-                ) : (
-                  <span> · No matching policy.</span>
-                )}{' '}
-                {preview.effect === 'allow'
-                  ? 'Usual Trust and tool-access checks still apply.'
-                  : preview.effect === 'ask'
-                    ? 'Confirmation is required; background work is refused instead.'
-                    : 'The matching action is refused.'}{' '}
-                Nothing was executed.
-              </Notice>
-            )}
-          </section>
+          {!botId && (
+            <section className="policy-preview" aria-labelledby="policy-preview-title">
+              <h2 id="policy-preview-title">Preview this draft</h2>
+              <p className="policy-note">
+                Test a synthetic action descriptor. This only matches rules: no model, app, browser
+                or action is run, and nothing is saved. It does not predict the final Trust
+                decision.
+              </p>
+              <div className="policy-grid">
+                <Field label="Test action" hint="One concrete action, without wildcards.">
+                  <Input
+                    value={test.action}
+                    maxLength={200}
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    onChange={(event) => setTest({ ...test, action: event.target.value })}
+                  />
+                </Field>
+                <BotScope preview value={testBot} bots={bots} onChange={setTestBot} />
+              </div>
+              <details className="policy-advanced">
+                <summary>Optional test filters</summary>
+                <ScopeFields value={test} connections={connections} onChange={setTest} />
+              </details>
+              <Button
+                variant="outline"
+                disabled={previewing || busy}
+                onClick={() => void runPreview()}
+              >
+                {previewing ? 'Checking…' : 'Preview draft'}
+              </Button>
+              {previewError && <Notice>{previewError}</Notice>}
+              {preview && (
+                <Notice kind="info">
+                  <strong>{effects[preview.effect]}</strong>
+                  {preview.ruleIds.length ? (
+                    <span>
+                      {' '}
+                      · Matching winning policies:{' '}
+                      {preview.ruleIds
+                        .map(
+                          (id) =>
+                            draft.rules.find((rule) => rule.id === id)?.name ??
+                            'Unavailable policy',
+                        )
+                        .join(', ')}
+                      .
+                    </span>
+                  ) : (
+                    <span> · No matching policy.</span>
+                  )}{' '}
+                  {preview.effect === 'allow'
+                    ? 'Usual Trust and tool-access checks still apply.'
+                    : preview.effect === 'ask'
+                      ? 'Confirmation is required; background work is refused instead.'
+                      : 'The matching action is refused.'}{' '}
+                  Nothing was executed.
+                </Notice>
+              )}
+            </section>
+          )}
           <p className="policy-note" role="status">
             {dirty ? 'Unsaved changes' : 'All changes saved'} · Revision {draft.revision}
           </p>

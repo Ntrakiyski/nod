@@ -46,13 +46,19 @@ import {
 } from '../src/server/action-presentation.ts';
 import { createCommunication } from '../src/server/communication.ts';
 import { channelReply } from '../src/server/channels.ts';
-import { ApprovalCard, ApprovalChoiceCard } from '../src/web/components/action-card.tsx';
+import {
+  ApprovalCard,
+  ApprovalChoiceCard,
+  ApprovalFields,
+} from '../src/web/components/action-card.tsx';
 import { MessageText } from '../src/web/components/message.tsx';
 import { createE2eCurators } from '../scripts/e2e-curators.ts';
 import { createIntegrationFixture } from '../scripts/e2e-fixtures.ts';
 import { createPiMemoryCurator } from '../src/providers/pi/memory-curator.ts';
 import { createIntegrations } from '../src/server/integrations.ts';
 import { createChatSdkTransport } from '../src/providers/chat-sdk/index.ts';
+import { outlookEmailAdapter, outlookEmailVersion } from '../src/shared/email.ts';
+import { prepareReviewedEmail } from '../src/server/email-approval.ts';
 
 function markdownNodes(markdown: string) {
   const tree = unified().use(remarkParse).use(remarkGfm).parse(markdown);
@@ -174,6 +180,97 @@ test('an ordinary message format failure makes no claim about an action', async 
       return true;
     },
   );
+});
+
+test('Outlook review keeps the entire literal message safe and local without a wording model', async () => {
+  const body =
+    '  <script>synthetic-private-script()</script>\n![image](https://example.test/never-fetch)\n' +
+    'Synthetic private body with line breaks\n'.repeat(180) +
+    '  ';
+  const args = {
+    connectionId: randomUUID(),
+    to_recipients: ['to@example.test'],
+    cc_recipients: ['cc@example.test'],
+    bcc_recipients: ['bcc@example.test'],
+    subject: 'Synthetic private subject',
+    body,
+    is_html: true,
+    attachment: {
+      workspaceFile: 'synthetic.bin',
+      name: 'synthetic.bin',
+      mimeType: 'application/octet-stream',
+      size: 6,
+      sha256: '1'.repeat(64),
+    },
+  };
+  const email = prepareReviewedEmail(
+    args,
+    {
+      connectionId: args.connectionId,
+      binding: 'synthetic-private-binding',
+      identity: 'sender@example.test',
+    },
+    { adapter: outlookEmailAdapter, version: outlookEmailVersion },
+  );
+  let modelCalls = 0;
+  const communication = createCommunication({
+    pool: { query: async () => ({ rows: [] }) } as unknown as pg.Pool,
+    ownerId: 'synthetic-owner',
+    review: async () => {
+      modelCalls++;
+      assert.fail('Private literal email evidence must not reach the wording model.');
+    },
+  });
+  const proposal = {
+    turn: { threadId: randomUUID(), turnId: randomUUID() },
+    action: 'OUTLOOK_SEND_EMAIL',
+    args,
+    details: { email },
+  };
+  const result = await communication.describe(proposal);
+  assert.equal(modelCalls, 0);
+  assert.equal(result.cardQuestion, 'Send this exact message once?');
+  assert(!result.question.includes(email.account.binding));
+  const content = approvalContent(proposal.action, args, email);
+  assert.equal(content.body, body);
+  assert.equal(content.bodyCut, undefined);
+  const html = renderToStaticMarkup(
+    createElement(ApprovalFields, { fields: content.fields!, body: content.body }),
+  );
+  type Node = DefaultTreeAdapterMap['node'];
+  const text = (node: Node): string =>
+    'value' in node ? node.value : 'childNodes' in node ? node.childNodes.map(text).join('') : '';
+  const root = parseFragment(html);
+  assert(text(root).includes(body));
+  const active: string[] = [];
+  const visit = (node: Node) => {
+    if ('tagName' in node && ['script', 'img', 'iframe', 'a'].includes(node.tagName))
+      active.push(node.tagName);
+    if ('childNodes' in node) node.childNodes.forEach(visit);
+  };
+  visit(root);
+  assert.deepEqual(active, []);
+  assert(
+    content.fields!.some((field) => field.label === 'Bcc' && field.value === 'bcc@example.test'),
+  );
+  assert(
+    content.fields!.some(
+      (field) => field.label === 'Attachments' && field.value.includes(email.attachments[0].sha256),
+    ),
+  );
+  for (const changedBody of ['Synthetic text\u202e hidden', 'Open /vault/synthetic-private']) {
+    const changedArgs = { ...args, body: changedBody };
+    const changedEmail = prepareReviewedEmail(changedArgs, email.account, {
+      adapter: outlookEmailAdapter,
+      version: outlookEmailVersion,
+    });
+    await assert.rejects(
+      communication.describe({ ...proposal, args: changedArgs, details: { email: changedEmail } }),
+      /cannot be shown completely/,
+    );
+  }
+  await assert.rejects(communication.describe({ ...proposal, details: {} }), /review.*unavailable/);
+  assert.equal(modelCalls, 0);
 });
 
 test('browser confirmation uses the page as context without displaying its action data', async () => {

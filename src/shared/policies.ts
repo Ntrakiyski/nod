@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { outlookEmailAdapter } from './email.ts';
 
 export const policyMatchSchema = z
   .object({
@@ -30,8 +31,20 @@ export const policyRuleSchema = z
     enabled: z.boolean(),
     botId: z.uuid().optional(),
     match: policyMatchSchema,
+    emailProtection: z.literal(outlookEmailAdapter).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (rule) =>
+      !rule.emailProtection ||
+      (rule.match.action === '*' &&
+        Boolean(rule.match.connectionId) &&
+        !rule.match.pathId &&
+        !rule.match.tool &&
+        !rule.match.host &&
+        rule.effect === 'ask'),
+    { message: 'Outlook protection needs one exact account and the reviewed email preset.' },
+  );
 
 export const policySettingsSchema = z
   .object({ revision: z.number().int().nonnegative(), rules: z.array(policyRuleSchema).max(200) })
@@ -49,5 +62,6 @@ export const policyDescriptorSchema = z
 
 export type PolicyRule = z.infer<typeof policyRuleSchema>;
 export type PolicySettings = z.infer<typeof policySettingsSchema>;
+export type ScopedPolicySettings = PolicySettings & { botId: string; inherited: PolicyRule[] };
 export type PolicyDescriptor = z.infer<typeof policyDescriptorSchema>;
 export type PolicyResult = { effect: 'allow' | 'ask' | 'deny'; ruleIds: string[] };

@@ -1,0 +1,32 @@
+.settings-proposal {
+  display: grid;
+  gap: 12px;
+  margin-block: 16px;
+  min-width: 0;
+}
+.settings-proposal fieldset {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.settings-proposal pre {
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.settings-clause {
+  margin-block: 12px;
+  overflow-wrap: anywhere;
+}
+.settings-clause blockquote {
+  white-space: pre-wrap;
+  margin-block: 8px;
+}
+.bot-panel .secondary-page {
+  padding: 0;
+}
+.bot-panel .policy-grid,
+.bot-panel .decision-test-controls {
+  grid-template-columns: minmax(0, 1fr);
+}

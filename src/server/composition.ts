@@ -237,6 +237,8 @@ import type { VaultActivityReason } from '../shared/contracts.ts';
 import { createTriage, getPreferences } from './triage.ts';
 import { createTasks } from './tasks.ts';
 import { botAction, botChange, botCreate, createBots } from './bots.ts';
+import { createBotSetup } from './bot-setup.ts';
+import { createSettingsProposals } from './settings-proposals.ts';
 import { createActivity, createActivityLine } from './activity.ts';
 import {
   checkedKeyStore,
@@ -1531,7 +1533,13 @@ async function initializeApplication(
           return session.runConnectedCli(cli, args, environment, timeoutSeconds);
         }
       : undefined;
+  const policies = await createPolicies({ pool, ownerId, refresh });
   const discovered = await createDiscoveredConnections(pool, {
+    policy: async (turn, action, args) => {
+      if (turn) await policies.check(turn, action, args);
+      else if ((await policies.global(action, args)).effect !== 'allow')
+        throw new PolicyError('Your Policies restrict this connected route. No request was sent.');
+    },
     analytics: captureAnalytics,
     analyticsConsent,
     ownerId,
@@ -1572,7 +1580,30 @@ async function initializeApplication(
   let vault!: Awaited<ReturnType<typeof createVault>>;
   let vaultAccess!: Awaited<ReturnType<typeof createVaultAccess>>;
   let payments!: Awaited<ReturnType<typeof createPayments>>;
-  const policies = await createPolicies({ pool, ownerId, refresh });
+  const botSetup = createBotSetup({
+    pool,
+    ownerId,
+    refresh,
+    ...(adapters.models
+      ? { modelStatus: (selection) => adapters.models!.describe(selection) }
+      : {}),
+  });
+  const settingsProposals = createSettingsProposals({
+    pool,
+    ownerId,
+    policies,
+    decisions: decisionSettings,
+    refresh,
+    run: (work) => ledger.forOwner(work),
+    safeError: safeIntegrationFailure,
+    generate: (instructions, input, signal, _question, responseSchema) =>
+      onboardingCurator.configured
+        ? onboardingCurator.curate(
+            { task: 'review', instructions, input, responseSchema, automatic: false },
+            signal,
+          )
+        : Promise.resolve(undefined),
+  });
   const previews = adapters.linkPreviews;
   const icon = previews ? cachedIcons((origin) => previews.icon(origin)) : undefined;
   const computerUse = createComputerUse(pool, ownerId, {
@@ -1911,7 +1942,7 @@ async function initializeApplication(
                           integrations.serviceWait('action', action);
                           const turn = { threadId: provenance.threadId, turnId: provenance.turnId };
                           await integrations.assertToolAccess(ownerId, action, args, turn);
-                          const { verifiedBinding, validateCalendar } =
+                          const { verifiedBinding, validateCalendar, verifiedEmail } =
                             await approvalTargets.verifyConfirmedTarget(action, args, provenance);
                           const ready = hasWorkspaceFiles(args)
                             ? await integrations
@@ -1941,6 +1972,7 @@ async function initializeApplication(
                             verifiedBinding,
                             validateCalendar,
                             provenance.confirmed,
+                            verifiedEmail,
                           );
                           await ledger.action(
                             provenance.turnId,
@@ -1961,7 +1993,8 @@ async function initializeApplication(
                                 return name;
                               })
                             ).value,
-                            mailCheck,
+                            (emails, signal) =>
+                              mailCheck(emails, signal, { turnId: provenance.turnId }),
                           );
                         })());
       if (action.startsWith('NOD_') && action !== 'NOD_vault_allow')
@@ -2005,11 +2038,12 @@ async function initializeApplication(
           context.confirmed,
         );
     },
-    (reply, signal) => ledger.forOwner(() => trust.answer(reply, signal)),
+    (reply, signal, context) => ledger.forOwner(() => trust.answer(reply, signal, context)),
     communication.describe,
     captureAnalytics,
     createErrorRedactor(secrets),
-    (input, signal) => ledger.forOwner(() => trust.classifyRepeatedAction(input, signal)),
+    (input, signal, context) =>
+      ledger.forOwner(() => trust.classifyRepeatedAction(input, signal, context)),
     policies,
   );
   retireScheduleConfirmations = approvals.retireScheduleConfirmations;
@@ -2483,6 +2517,19 @@ async function initializeApplication(
         : undefined,
       mailCheck,
       executeConfirmation: approvals.executeConfirmed,
+      setupTurn: async (turn, signal) => {
+        signal.throwIfAborted();
+        const profile = (
+          await pool.query<{ id: string }>(
+            'SELECT b.id FROM turns t JOIN bots b ON b.id=t.bot_id AND b.owner_id=t.owner_id WHERE t.id=$1 AND t.owner_id=$2 AND b.archived_at IS NULL',
+            [turn.turnId, ownerId],
+          )
+        ).rows[0];
+        if (!profile) throw new Error('This bot is unavailable for setup.');
+        signal.throwIfAborted();
+        const question = await botSetup.question(profile.id);
+        return `This bot needs your setup review before it can work. ${question} Your saved settings are kept if you leave and return. No ordinary work has started.`;
+      },
       stoppedOutcomes: approvals.stoppedOutcomes,
       bindVerificationQuestion: chatVerification.bindQuestion,
       reactToMessage: reactions.react,
@@ -3114,6 +3161,7 @@ async function initializeApplication(
   ledger.registerRoutes(app);
   policies.registerRoutes(app);
   decisionSettings.registerRoutes(app);
+  settingsProposals.registerRoutes(app);
   activityLog.registerRoutes(app);
   registerSpeechSettings(app, {
     speech,
@@ -3138,6 +3186,7 @@ async function initializeApplication(
   onboardingProfile.registerRoutes(app);
   tasks.registerRoutes(app);
   bots.registerRoutes(app);
+  botSetup.registerRoutes(app);
   triage.registerRoutes(app);
   let channelSettings: Awaited<ReturnType<typeof createChannelSettings>> | undefined;
   let lastChannelObservation: { consentVersion: number; signature: string } | undefined;
@@ -3203,8 +3252,8 @@ async function initializeApplication(
       ...(channelSettings ? { pair: channelSettings.pair } : {}),
       transport: messaging,
       isRetirableScheduleConfirmation: approvals.isRetirableScheduleConfirmation,
-      classifyRetiredReply: (reply, expired) =>
-        ledger.forOwner(() => trust.classifyRetiredReply(reply, expired)),
+      classifyRetiredReply: (reply, expired, context) =>
+        ledger.forOwner(() => trust.classifyRetiredReply(reply, expired, context)),
       acceptVerification: (text, input) => chatVerification.accept(text, input),
       reacted: (messageId, reaction) => reactToMessage(messageId, reaction),
       activeThread: (client) => lockThread(client),

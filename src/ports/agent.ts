@@ -119,6 +119,7 @@ export interface RuntimeContext {
   threadId: string;
   turnId: string;
   sessionId: string;
+  assertCapability?: () => Promise<void>;
   resumed?: boolean;
   contextRestart?: string;
   prompt: string;

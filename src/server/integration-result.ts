@@ -58,6 +58,7 @@ export type Mail = { from: string; subject: string; text: string };
 export type MailCheck = (
   emails: Mail[],
   signal?: AbortSignal,
+  context?: import('../ports/decisions.ts').DecisionContext,
 ) => Promise<Array<boolean | string | undefined>>;
 
 const mailCheckChars = 8000;

@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
 import { botToolAccessSchema, type BotToolAccess } from '../shared/bots.ts';
+import { assertBotReady } from './bot-configuration.ts';
 
 export class BotToolAccessError extends Error {
   readonly statusCode = 403;
@@ -27,6 +28,7 @@ export function botToolAllowed(
 export function createBotToolAccess(pool: Pool, ownerId: string) {
   async function policy(turnId?: string): Promise<BotToolAccess> {
     if (!turnId) return { mode: 'all' };
+    await assertBotReady(pool, ownerId, turnId);
     const { rows } = await pool.query<{ bot_id: string | null; tool_access: unknown }>(
       `SELECT t.bot_id,b.tool_access FROM turns t LEFT JOIN bots b
          ON b.id=t.bot_id AND b.owner_id=t.owner_id AND b.archived_at IS NULL

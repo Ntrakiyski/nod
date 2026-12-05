@@ -7,7 +7,6 @@ import {
   botInstructionsLimit,
   botObjectiveLimit,
   botJobLimit,
-  botEmojis,
   botName,
   botNameLimit,
   type Bot,
@@ -101,6 +100,9 @@ export function createBots(options: {
       avatar: string;
       model: ModelSelection;
       tool_access: Bot['toolAccess'];
+      setup_status: 'pending' | 'complete';
+      config_revision: number;
+      setup_accepted_at: Date | null;
       created_at: Date;
       status: string | null;
       question: string | null;
@@ -109,7 +111,7 @@ export function createBots(options: {
       latest_id: string | null;
       latest_at: Date | null;
     }>(
-      `SELECT b.id,b.name,b.job,b.objective,b.instructions,b.avatar,b.model,b.tool_access,b.created_at,t.status,q.text AS question,
+      `SELECT b.id,b.name,b.job,b.objective,b.instructions,b.avatar,b.model,b.tool_access,b.setup_status,b.config_revision,b.setup_accepted_at,b.created_at,t.status,q.text AS question,
          last.role AS last_role,last.text AS last_text,latest.id AS latest_id,latest.created_at AS latest_at
        FROM bots b
        LEFT JOIN LATERAL (SELECT u.id,u.status FROM turns u WHERE u.owner_id=b.owner_id AND u.bot_id=b.id
@@ -138,6 +140,11 @@ export function createBots(options: {
         avatar: row.avatar,
         model: row.model,
         toolAccess: row.tool_access,
+        setup: {
+          status: row.setup_status,
+          revision: row.config_revision,
+          acceptedAt: row.setup_accepted_at?.toISOString() ?? null,
+        },
         createdAt: row.created_at.toISOString(),
         status,
         question: status === 'needs_you' && row.question ? line(row.question, 400) : null,
@@ -200,25 +207,16 @@ export function createBots(options: {
       instructions?: string;
       avatar?: string;
       model?: ModelSelection;
+      id?: string;
     },
   ) {
     const name = await freeName(client, profile.name);
-    let avatar = profile.avatar;
-    if (avatar === undefined) {
-      const used = (
-        await client.query<{ avatar: string }>(
-          'SELECT avatar FROM bots WHERE owner_id=$1 AND archived_at IS NULL',
-          [ownerId],
-        )
-      ).rows;
-      const free = botEmojis.filter((emoji) => !used.some((row) => row.avatar === emoji));
-      const choices = free.length ? free : botEmojis;
-      avatar = choices[Math.floor(Math.random() * choices.length)]!;
-    } else await keepAvatar(client, avatar);
+    const avatar = profile.avatar ?? '';
+    await keepAvatar(client, avatar);
     const model = profile.model ?? options.nodModel?.();
     if (!model) throw failure('Connect a model in Settings before you add a bot.', 409);
     options.validateModel?.(model);
-    const id = randomUUID();
+    const id = profile.id ?? randomUUID();
     await client.query(
       `INSERT INTO bots(id,owner_id,name,job,objective,instructions,avatar,model,uid)
        VALUES($1,$2,$3,$4,$5,$6,$7,$8,(SELECT COALESCE(max(uid),99999)+1 FROM bots WHERE owner_id=$2))`,
@@ -364,6 +362,7 @@ export function createBots(options: {
     app.post('/api/bots', async (request) => {
       const profile = z
         .object({
+          id: z.uuid().optional(),
           name: z.string(),
           avatar: botAvatarSchema.optional(),
           model: modelSelectionInput.optional(),

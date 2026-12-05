@@ -5,6 +5,7 @@ import type {
   DecisionQuestion,
   DecisionResolver,
   ModelReview,
+  DecisionContext,
 } from '../ports/decisions.ts';
 import { withTurnLock, type TurnRef } from './thread.ts';
 import { turnOrigin, type ApprovalRepeat } from './approvals.ts';
@@ -29,6 +30,7 @@ import {
 
 import { createTrustReview } from './trust-review.ts';
 import { PolicyError, type createPolicies } from './policies.ts';
+import { assertBotReady } from './bot-configuration.ts';
 
 export type TrustReason = 'background' | 'schedule' | 'unrequested' | 'rule';
 
@@ -87,6 +89,7 @@ export function createTrust(options: {
       }
   > {
     signal?.throwIfAborted();
+    await assertBotReady(pool, ownerId, turn.turnId);
     const origin = await turnOrigin(turn.turnId);
     if (!origin) throw new Error('This turn is no longer running.');
     const restriction = await options.policies?.check(turn, action, args);
@@ -254,13 +257,13 @@ export function createTrust(options: {
     const answer =
       replacementNeedsApproval || restriction?.effect === 'ask'
         ? { run: false }
-        : await review(instructions, input, signal, undefined, trustResponseSchema(sources)).catch(
-            (error: unknown) => {
-              failed = true;
-              if (!signal?.aborted) logFailure('trust_check_failed', error);
-              return undefined;
-            },
-          );
+        : await review(instructions, input, signal, undefined, trustResponseSchema(sources), {
+            turnId: turn.turnId,
+          }).catch((error: unknown) => {
+            failed = true;
+            if (!signal?.aborted) logFailure('trust_check_failed', error);
+            return undefined;
+          });
     signal?.throwIfAborted();
     unchanged();
     const evaluated = evaluateTrustBasis(
@@ -358,8 +361,10 @@ export function createTrust(options: {
     args: Record<string, unknown>,
     schema: Record<string, unknown>,
     signal: AbortSignal,
+    context?: DecisionContext,
   ) {
     signal.throwIfAborted();
+    if (context && 'turnId' in context) await assertBotReady(pool, ownerId, context.turnId);
     if (options.policies && (await options.policies.global(action, args)).effect !== 'allow')
       return false;
     const currentRules = async () =>
@@ -373,21 +378,28 @@ export function createTrust(options: {
       action: { name: action, arguments: args, schema },
       ...(rules ? { userRules: rules } : {}),
     };
-    const result = await review(readInstructions, input, signal, {
-      name: 'readOnly',
-      uncertainValue: false,
-      choices: [
-        {
-          value: false,
-          description:
-            'The action can write, has an uncertain effect, or requires asking under an owner rule.',
-        },
-        {
-          value: true,
-          description: 'The complete action only reads and no owner rule requires asking.',
-        },
-      ],
-    }).catch(() => undefined);
+    const result = await review(
+      readInstructions,
+      input,
+      signal,
+      {
+        name: 'readOnly',
+        uncertainValue: false,
+        choices: [
+          {
+            value: false,
+            description:
+              'The action can write, has an uncertain effect, or requires asking under an owner rule.',
+          },
+          {
+            value: true,
+            description: 'The complete action only reads and no owner rule requires asking.',
+          },
+        ],
+      },
+      undefined,
+      context,
+    ).catch(() => undefined);
     signal.throwIfAborted();
     if ((await currentRules()) !== rules) return false;
     if (options.policies && (await options.policies.global(action, args)).effect !== 'allow')
@@ -395,7 +407,7 @@ export function createTrust(options: {
     return (result as { readOnly?: unknown } | undefined)?.readOnly === true;
   }
 
-  async function answer(reply: string, signal?: AbortSignal) {
+  async function answer(reply: string, signal?: AbortSignal, context?: DecisionContext) {
     const thumb = /^(👍|👎)\uFE0F?\p{Emoji_Modifier}?$/u.exec(reply.trim());
     if (thumb) return thumb[1] === '👍';
     const question: DecisionQuestion = {
@@ -413,7 +425,14 @@ export function createTrust(options: {
     };
     const timeout = AbortSignal.timeout(10_000);
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const result = await review(answerInstructions, { reply }, deadline, question);
+    const result = await review(
+      answerInstructions,
+      { reply },
+      deadline,
+      question,
+      undefined,
+      context,
+    );
     deadline.throwIfAborted();
     const value = result && typeof result === 'object' && (result as { answer?: unknown }).answer;
     return value === 'yes' ? true : value === 'no' ? false : undefined;
@@ -425,6 +444,7 @@ export function createTrust(options: {
     choices: Array<{ value: Value; description: string }>,
     input: Record<string, unknown>,
     signal?: AbortSignal,
+    context?: DecisionContext,
   ): Promise<Value | 'uncertain'> {
     const minProbability = 0.99;
     const question: DecisionQuestion = {
@@ -435,7 +455,7 @@ export function createTrust(options: {
     };
     const timeout = AbortSignal.timeout(10_000);
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const result = await review(instructions, input, deadline, question);
+    const result = await review(instructions, input, deadline, question, undefined, context);
     deadline.throwIfAborted();
     if (!result || typeof result !== 'object') return 'uncertain';
     const { probability } = result as { probability?: unknown };
@@ -453,6 +473,7 @@ export function createTrust(options: {
   function classifyRetiredReply(
     reply: string,
     expiredConfirmation: string,
+    context?: DecisionContext,
   ): Promise<'new' | 'stale' | 'uncertain'> {
     return classifyReply(
       'retiredReply',
@@ -462,12 +483,15 @@ export function createTrust(options: {
         { value: 'stale', description: 'An old decision or reply without a clear new request.' },
       ],
       { reply, expiredConfirmation },
+      undefined,
+      context,
     );
   }
 
   function classifyRepeatedAction(
     input: ApprovalRepeat,
     signal?: AbortSignal,
+    context?: DecisionContext,
   ): Promise<'new' | 'same' | 'uncertain'> {
     return classifyReply(
       'repeatedAction',
@@ -484,6 +508,7 @@ export function createTrust(options: {
       ],
       { ...input },
       signal,
+      context,
     );
   }
 

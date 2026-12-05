@@ -328,6 +328,7 @@ export function createAgentRuntime(dependencies: {
   const completedDisposals = new Set<string>();
 
   async function runTurn(input: RuntimeContext): Promise<RuntimeResult> {
+    await input.assertCapability?.();
     if (disposed) throw new Error('The runtime has stopped.');
     threadIdentity(input.threadId);
     if (activeTurns.has(input.turnId)) throw new Error('This turn is already active.');
@@ -645,6 +646,8 @@ export function createAgentRuntime(dependencies: {
       const label = name.replaceAll('_', ' ');
       const pending = (async () => {
         assertActive();
+        await context.assertCapability?.();
+        assertActive();
         const revision = requestRevision;
         if (context.proactivity) {
           const safe =
@@ -920,7 +923,15 @@ export function createAgentRuntime(dependencies: {
           );
       }
       await mkdir(context.workspacePath, { recursive: true, mode: 0o700 });
-      const rootWorkspace = dependencies.workspace.open(context);
+      const openedWorkspace = dependencies.workspace.open(context);
+      const rootWorkspace = {
+        ...openedWorkspace,
+        exec: async (...args: Parameters<typeof openedWorkspace.exec>) => {
+          await context.assertCapability?.();
+          assertActive();
+          return openedWorkspace.exec(...args);
+        },
+      };
       let workspace = rootWorkspace;
       if (context.taskContext) {
         const path = `${rootWorkspace.path}/tasks/${context.taskContext.id}`;

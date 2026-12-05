@@ -143,6 +143,7 @@ interface ChannelOptions {
   classifyRetiredReply?: (
     text: string,
     expiredConfirmation: string,
+    context?: import('../ports/decisions.ts').DecisionContext,
   ) => Promise<'new' | 'stale' | 'uncertain'>;
   attributeMediaUsage?(client: PoolClient, ids: string[], turnId: string): Promise<void>;
   pair?: (request: ChannelPairingRequest, signal: AbortSignal) => Promise<boolean>;
@@ -869,8 +870,8 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
   }
 
   async function hiddenReplyTarget(database: Pool | PoolClient, messageId: string) {
-    const result = await database.query<{ text: string }>(
-      'SELECT text FROM messages WHERE id=$1 AND owner_id=$2 AND hidden_at IS NOT NULL',
+    const result = await database.query<{ text: string; turn_id: string | null }>(
+      'SELECT text,turn_id FROM messages WHERE id=$1 AND owner_id=$2 AND hidden_at IS NOT NULL',
       [messageId, ownerId],
     );
     return result.rows[0];
@@ -1227,7 +1228,11 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
     const retiredAnswer =
       permittedBeforeAnswer && retiredBeforeAnswer && hiddenBeforeAnswer && !command
         ? ((await options
-            .classifyRetiredReply?.(pending.text, hiddenBeforeAnswer.text)
+            .classifyRetiredReply?.(
+              pending.text,
+              hiddenBeforeAnswer.text,
+              hiddenBeforeAnswer.turn_id ? { turnId: hiddenBeforeAnswer.turn_id } : undefined,
+            )
             .catch(() => 'uncertain' as const)) ?? 'uncertain')
         : undefined;
     const answer =

@@ -38,6 +38,8 @@ import type { AppState, Task } from '../src/shared/contracts.ts';
 import { modelPricingSignature, type WorkUsageResponse } from '../src/shared/models.ts';
 import { mergeMessages } from '../src/web/lib/chat-messages.ts';
 import { ApprovalCard, ApprovalChoiceCard } from '../src/web/components/action-card.tsx';
+import { outlookEmailAdapter, outlookEmailVersion } from '../src/shared/email.ts';
+import type { LiteralEmail } from '../src/ports/integrations.ts';
 
 function syntheticConfirmation(input: Record<string, unknown>) {
   const data = input.data as {
@@ -245,6 +247,10 @@ export const approvalCases = inParts(
     const advertisedMcp = new Map<string, string>();
     const opened: Array<{ turnId: string; model?: string; helper: boolean }> = [];
     const integrationFixture = createIntegrationFixture(`http://localhost:${port}`);
+    const proposalUsageId = randomUUID();
+    let proposalModelCalls = 0;
+    const emailWrites: Array<{ message: LiteralEmail; accountId: string }> = [];
+    let emailSendWait: ((signal?: AbortSignal) => Promise<void>) | undefined;
     const { createModelService } = await import('../src/server/models.ts');
     const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
     const models = createModelService({
@@ -269,6 +275,19 @@ export const approvalCases = inParts(
       id: 'fixture',
       configured: true,
       curate: async ({ task, input, instructions, responseSchema }, _signal, report) => {
+        if (task === 'review' && 'ownerClauses' in input) {
+          proposalModelCalls++;
+          assert(responseSchema);
+          assert.deepEqual(input.ownerClauses, [{ index: 0, text: 'Ask before every action.' }]);
+          report?.({
+            id: proposalUsageId,
+            model: 'fixture-proposal',
+            inputTokens: 10,
+            outputTokens: 5,
+            costUsd: 0.0001,
+          });
+          return { conflict: false, clauses: [{ index: 0, kind: 'ask_all' }] };
+        }
         if (task === 'review' && Object(input).action?.name === 'GOOGLECALENDAR_EVENTS_GET')
           await calendarReadReview?.();
         if (String(Object(input).action?.name).startsWith('GOOGLECALENDAR_'))
@@ -739,10 +758,21 @@ export const approvalCases = inParts(
         }),
         integrations: {
           ...integrationFixture.provider,
+          supportedServices: [...(integrationFixture.provider.supportedServices ?? []), 'outlook'],
           connectionBackoff: () => connectionWait,
           createSession: async (...args) => {
             appSessions++;
             const session = await integrationFixture.provider.createSession(...args);
+            session.email = {
+              adapter: outlookEmailAdapter,
+              version: outlookEmailVersion,
+              send: async (message, accountId, signal) => {
+                signal?.throwIfAborted();
+                emailWrites.push({ message: structuredClone(message), accountId });
+                await emailSendWait?.(signal);
+                return { accepted: true, delivery: 'unconfirmed' };
+              },
+            };
             await calendarSession?.();
             session.upload = async (_action, file) => {
               uploadAttempts++;
@@ -3557,6 +3587,314 @@ export const approvalCases = inParts(
         },
       );
 
+      await inPart(
+        'Outlook canonical approval sends exactly once and stale or interrupted evidence cannot replay',
+        async () => {
+          const connect = await request('POST', '/api/apps/outlook/connect', {});
+          assert.equal(connect.statusCode, 200, connect.body);
+          const accountId = new URL(connect.json().url).pathname.split('/').pop()!;
+          const consent = await application.app.inject({
+            method: 'POST',
+            url: `/e2e/connect/${accountId}`,
+            headers,
+          });
+          const callback = new URL(String(consent.headers.location));
+          await application.app.inject({ url: `${callback.pathname}${callback.search}`, headers });
+          const connection = (
+            await pool.query(
+              "SELECT id FROM app_connections WHERE owner_id=$1 AND slug='outlook' AND account_id=$2",
+              [ownerId, accountId],
+            )
+          ).rows[0];
+          assert(connection);
+          const current = (await request('GET', '/api/policies')).json();
+          const rule = {
+            id: randomUUID(),
+            name: 'Synthetic Outlook protection',
+            enabled: true,
+            effect: 'ask',
+            match: { action: '*', connectionId: connection.id },
+            emailProtection: outlookEmailAdapter,
+          };
+          const saved = await request('PUT', '/api/policies', {
+            revision: current.revision,
+            rules: [...current.rules, rule],
+          });
+          assert.equal(saved.statusCode, 200, saved.body);
+          const priorSearch = toolSearch;
+          toolSearch = {
+            OUTLOOK_SEND_EMAIL: {
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  body: { type: 'string' },
+                  subject: { type: 'string' },
+                  to_recipients: { type: 'array', items: { type: 'string' } },
+                },
+              },
+            },
+          };
+          const file = Buffer.from('Synthetic Outlook attachment');
+          workspaceFiles.set('synthetic-outlook.txt', file);
+          const args = {
+            connectionId: connection.id,
+            to_recipients: ['to@example.test'],
+            cc_recipients: ['cc@example.test'],
+            bcc_recipients: ['bcc@example.test'],
+            subject: 'Synthetic complete Outlook review',
+            body: 'Synthetic private complete body\n'.repeat(220),
+            attachment: {
+              workspaceFile: 'synthetic-outlook.txt',
+              name: 'synthetic-outlook.txt',
+              mimeType: 'text/plain',
+            },
+          };
+          const confirm = async (card: any) => {
+            const input = {
+              text: 'Send email',
+              replyToMessageId: card.confirmation_message_id,
+              clientMessageId: randomUUID(),
+              approvalAnswer: { approvalId: card.id, approved: true },
+            };
+            const accepted = await request('POST', '/api/messages', input);
+            assert.equal(accepted.statusCode, 200, accepted.body);
+            assert.deepEqual(
+              (await request('POST', '/api/messages', input)).json(),
+              accepted.json(),
+            );
+            return accepted.json().turnId as string;
+          };
+          try {
+            const proposed = await propose('OUTLOOK_SEND_EMAIL', args, 'apps');
+            const [card] = await approvalsFor(proposed);
+            assert(card);
+            assert.equal(card.details.email.body, args.body);
+            assert.deepEqual(card.details.email.bcc, args.bcc_recipients);
+            const shown = (
+              await request('GET', `/api/messages/around/${card.confirmation_message_id}`)
+            )
+              .json()
+              .find((message: any) => message.id === card.confirmation_message_id).approval;
+            assert.equal(shown.body, args.body);
+            assert.equal(shown.bodyCut, undefined);
+            assert.equal(emailWrites.length, 0);
+            const accepted = await confirm(card);
+            await waitFor(accepted, 'succeeded');
+            assert.equal((await approvalsFor(proposed))[0].status, 'completed');
+            assert.equal(emailWrites.length, 1);
+            assert.equal(emailWrites[0].accountId, accountId);
+            assert.equal(emailWrites[0].message.body, args.body);
+            assert.deepEqual(emailWrites[0].message.attachments[0].bytes, Uint8Array.from(file));
+            const stale = await propose(
+              'OUTLOOK_SEND_EMAIL',
+              { ...args, subject: 'Synthetic stale Outlook review' },
+              'apps',
+            );
+            const [staleCard] = await approvalsFor(stale);
+            workspaceFiles.set(
+              'synthetic-outlook.txt',
+              Buffer.from('Changed synthetic attachment'),
+            );
+            const staleAccepted = await confirm(staleCard);
+            await waitFor(staleAccepted, 'succeeded|failed');
+            assert.equal((await approvalsFor(stale))[0].status, 'expired');
+            assert.equal(emailWrites.length, 1);
+            workspaceFiles.set('synthetic-outlook.txt', file);
+            const interrupted = await propose(
+              'OUTLOOK_SEND_EMAIL',
+              { ...args, subject: 'Synthetic interrupted Outlook send' },
+              'apps',
+            );
+            const [interruptedCard] = await approvalsFor(interrupted);
+            emailSendWait = async () => {
+              throw new Error('Synthetic Outlook provider interrupted after dispatch');
+            };
+            const interruptedAccepted = await confirm(interruptedCard);
+            await waitFor(interruptedAccepted, 'succeeded|failed');
+            assert.equal((await approvalsFor(interrupted))[0].status, 'uncertain');
+            assert.equal(emailWrites.length, 2);
+            const duplicate = await request('POST', '/api/messages', {
+              text: 'Send email',
+              replyToMessageId: interruptedCard.confirmation_message_id,
+              clientMessageId: randomUUID(),
+              approvalAnswer: { approvalId: interruptedCard.id, approved: true },
+            });
+            assert.equal(duplicate.statusCode, 409, duplicate.body);
+            assert.equal(emailWrites.length, 2);
+          } finally {
+            emailSendWait = undefined;
+            toolSearch = priorSearch;
+            const latest = (await request('GET', '/api/policies')).json();
+            await request('PUT', '/api/policies', {
+              revision: latest.revision,
+              rules: latest.rules.filter((entry: any) => entry.id !== rule.id),
+            });
+          }
+        },
+      );
+      await inPart(
+        'settings proposal routes stay draft-only, require the owner key and record only model usage',
+        async () => {
+          const input = { surface: 'policies', text: 'Ask before every action.' };
+          const before = (await request('GET', '/api/policies')).json();
+          const appCalls = executedApps.length;
+          const writes = integrationFixture.writes.length;
+          const sessions = appSessions;
+          const checks = decisionInputs.length;
+          const unauthorized = await application.app.inject({
+            method: 'POST',
+            url: '/api/settings/proposals',
+            headers: { host: `localhost:${port}` },
+            payload: input,
+          });
+          assert.equal(unauthorized.statusCode, 401, unauthorized.body);
+          assert.equal(proposalModelCalls, 0);
+          const generated = await request('POST', '/api/settings/proposals', input);
+          assert.equal(generated.statusCode, 200, generated.body);
+          const proposal = generated.json();
+          assert.equal(proposalModelCalls, 1);
+          assert.deepEqual((await request('GET', '/api/policies')).json(), before);
+          assert.equal(executedApps.length, appCalls);
+          assert.equal(integrationFixture.writes.length, writes);
+          assert.equal(appSessions, sessions);
+          assert.equal(decisionInputs.length, checks);
+          const usage = (
+            await pool.query('SELECT owner_id,cost_usd,details FROM model_usage WHERE id=$1', [
+              proposalUsageId,
+            ])
+          ).rows[0];
+          assert(usage);
+          assert.equal(usage.owner_id, ownerId);
+          assert.equal(usage.cost_usd, 0.0001);
+          assert.doesNotMatch(JSON.stringify(usage), /Ask before every action/);
+          const unauthorizedSave = await application.app.inject({
+            method: 'POST',
+            url: '/api/settings/proposals/save',
+            headers: { host: `localhost:${port}` },
+            payload: { id: proposal.id, proposal },
+          });
+          assert.equal(unauthorizedSave.statusCode, 401, unauthorizedSave.body);
+          assert.deepEqual((await request('GET', '/api/policies')).json(), before);
+          const saved = await request('POST', '/api/settings/proposals/save', {
+            id: proposal.id,
+            proposal,
+          });
+          assert.equal(saved.statusCode, 200, saved.body);
+          assert.equal(saved.json().revision, before.revision + 1);
+          assert.equal(
+            (await request('POST', '/api/settings/proposals/save', { id: proposal.id, proposal }))
+              .statusCode,
+            409,
+          );
+          const restored = await request('PUT', '/api/policies', {
+            revision: saved.json().revision,
+            rules: before.rules,
+          });
+          assert.equal(restored.statusCode, 200, restored.body);
+        },
+      );
+      await inPart(
+        'owner setup routes persist answers, bind defaults and finish once without executing the objective',
+        async () => {
+          const beforeCalls = {
+            apps: executedApps.length,
+            sessions: appSessions,
+            writes: integrationFixture.writes.length,
+            models: proposalModelCalls,
+            checks: decisionInputs.length,
+          };
+          const created = await request('POST', '/api/bots', {
+            name: 'Synthetic setup bot',
+            model: models.view().selection,
+          });
+          assert.equal(created.statusCode, 200, created.body);
+          const bot = created.json();
+          assert.equal(bot.setup.status, 'pending');
+          const base = `/api/bots/${bot.id}/setup`;
+          const started = await request('POST', `${base}/answers`, { action: 'start_setup' });
+          assert.equal(started.statusCode, 200, started.body);
+          const repeated = await request('POST', `${base}/answers`, { action: 'start_setup' });
+          assert.deepEqual(repeated.json(), started.json());
+          const answer = await request('POST', `${base}/answers`, {
+            action: 'save_setup_answer',
+            revision: started.json().revision,
+            field: 'objective',
+            value: 'Review synthetic messages; ask before sending',
+          });
+          assert.equal(answer.statusCode, 200, answer.body);
+          const instructions = await request('POST', `${base}/answers`, {
+            action: 'save_setup_answer',
+            revision: answer.json().revision,
+            field: 'instructions',
+            value: 'Tone is guidance; no implicit approval',
+          });
+          assert.equal(instructions.statusCode, 200, instructions.body);
+          const defaults = await request('POST', `${base}/defaults`, {
+            action: 'use_platform_defaults',
+            review: instructions.json().review,
+          });
+          assert.equal(defaults.statusCode, 200, defaults.body);
+          const setupMessage = await request('POST', '/api/messages', {
+            botId: bot.id,
+            setupOnly: true,
+            text: 'yes, setup complete',
+            attachmentIds: [],
+          });
+          assert.equal(setupMessage.statusCode, 200, setupMessage.body);
+          await waitFor(setupMessage.json().turnId, 'succeeded');
+          assert.equal((await request('GET', base)).json().status, 'pending');
+          const payload = {
+            action: 'finish_setup',
+            review: defaults.json().review,
+            chatOnly: true,
+          };
+          const unauthorized = await application.app.inject({
+            method: 'POST',
+            url: `${base}/finish`,
+            headers: { host: `localhost:${port}` },
+            payload,
+          });
+          assert.equal(unauthorized.statusCode, 401, unauthorized.body);
+          assert.equal(
+            (await request('POST', `${base}/finish`, { ...payload, action: 'yes' })).statusCode,
+            400,
+          );
+          const finished = await request('POST', `${base}/finish`, payload);
+          assert.equal(finished.statusCode, 200, finished.body);
+          assert.equal(finished.json().status, 'complete');
+          assert.equal(
+            (
+              await request('POST', '/api/messages', {
+                botId: bot.id,
+                setupOnly: true,
+                text: 'Stale setup message',
+                attachmentIds: [],
+              })
+            ).statusCode,
+            409,
+          );
+          assert.equal(
+            (await request('POST', `${base}/finish`, payload)).json().acceptedAt,
+            finished.json().acceptedAt,
+          );
+          const patched = await request('PATCH', `/api/bots/${bot.id}`, {
+            instructions: 'Changed synthetic instructions',
+          });
+          assert.equal(patched.statusCode, 200, patched.body);
+          assert.equal(patched.json().setup.status, 'pending');
+          assert.equal((await request('POST', `${base}/finish`, payload)).statusCode, 409);
+          assert.deepEqual(
+            {
+              apps: executedApps.length,
+              sessions: appSessions,
+              writes: integrationFixture.writes.length,
+              models: proposalModelCalls,
+              checks: decisionInputs.length,
+            },
+            beforeCalls,
+          );
+        },
+      );
       section = 2;
       await inPart(
         "memory forgets a note or stops saving only after the owner's yes when they didn't ask",
