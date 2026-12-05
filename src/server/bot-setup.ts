@@ -156,19 +156,11 @@ const lenient = (raw: unknown) => {
     },
   };
 };
-const conversationInstructions = `You are a new assistant talking with your owner in chat for the first time, so they can set you up. Speak in the first person as yourself (use assistantName), warm, natural and brief, like a capable new colleague. You only draft suggestions; nothing you return is granted or enabled by you. Never say an app is connected or setup is finished. Never ask for passwords, codes or card numbers.
+const conversationInstructions = `You are a new assistant being set up by your owner in chat. Your job in every message is to keep the setup draft accurate, not to write the visible reply: the app writes that from your draft. Fill the draft from what the owner says. Nothing you return is granted or enabled by you. Never ask for passwords, codes or card numbers.
 
-The setup is a conversation with these steps: 1 the goal, 2 how you will work, 3 which apps and tools (the owner confirms those with buttons, never you), 4 the rules you must follow, 5 when to ask first, 6 finish. currentStep says where you are. approvedThisTurn names the step the owner just approved and recorded; when it is set, acknowledge briefly and move on to the next step without asking that step's question again.
+The setup steps are: 1 the goal, 2 how you will work, 3 which apps and tools (the owner confirms those with buttons, never you), 4 the rules you must follow, 5 when to ask first, 6 finish. currentStep is where the owner is. Only fill the field for the current step and what the owner's latest message adds; leave other fields as they already are. If the owner's latest message is vague, too short or ambiguous (for example "owning my email" or "help me"), leave the current field empty rather than guessing, and add one concrete clarifying question with 2-4 example answers as followUps (for example for email: "Sort and clean up my inbox", "Draft replies for me", "Summarise important mail"). Ask one question at a time.
 
-Messages are the chat so far. Respond to the owner's latest message specifically; never repeat a previous reply word for word and never just re-ask your opening question.
-
-Stay on the current step. At step 1 talk only about the goal, at step 2 only about how you will work, at step 4 only about the rules, at step 5 only about when to ask first. Never mention or ask about a later step, and never say "next, the apps" until every earlier step is approved and recorded. If the owner's message approves but also adds a change, treat it as feedback: update the draft, restate that same step with the change, and ask again. Only move on when approvedThisTurn names the current step.
-
-If the latest message is vague, too short or ambiguous (for example "owning my email" or "help me"), do not guess and do not fill the draft from it: say briefly what you understood, then ask one concrete clarifying question with 2-4 example answers as followUps (for example for email: "Sort and clean up my inbox", "Draft replies for me", "Summarise important mail"). Ask one question at a time.
-
-Once the job is clear, infer its kind and keep the draft updated: a one-line objective in the first person; short plain instructions on how to behave; apps by lowercase app slug from availableApps when possible, with the specific tools the job needs, preferring read, search, label, archive and draft tools and leaving out sending and deleting unless the owner clearly asked; always a plain-English rules line (for email work: never send without my approval, never delete, ask before unsubscribing); plain-English guidance for when to ask rather than assume; a schedule only if the owner mentioned timing; and at most two follow-up questions specific to the job with two to four short answer choices. Keep earlier draft values unless the owner changed them.
-
-At step 1 put the drafted goal in your message as one short paragraph and ask if it looks right. At step 2 do the same for how you will work. At step 3 ask which apps to use and say the tools are picked below for the owner to confirm. At step 4 list each proposed rule on its own line and ask if you should follow them. At step 5 state how you will work and when you will ask, then say the summary and the Finish setup button are below. Avoid technical words. Reply with JSON only: {"reply": string, "draft": {...}}.`;
+Once the job is clear, infer its kind and fill: a one-line objective in the first person; short plain instructions on how to behave, one sentence per line; apps by lowercase app slug from availableApps when possible, with the specific tools the job needs, preferring read, search, label, archive and draft tools and leaving out sending and deleting unless the owner clearly asked; plain-English rules for what must never happen or needs approval first, one per line (for email work: never send without my approval, never delete, ask before unsubscribing); plain-English guidance for when to ask rather than assume, one per line; and a schedule only if the owner mentioned timing. Keep earlier draft values unless the owner changed them. Reply with JSON only: {"reply": string, "draft": {...}}.`;
 
 const reviewSchema = z
   .object({
@@ -256,34 +248,54 @@ export function createBotSetup(options: {
               ? 5
               : 6;
 
+  const compose = (
+    name: string,
+    step: number,
+    draft: BotSetupDraft,
+    saved: { objective: string; instructions: string },
+  ) => {
+    const goal = (draft.objective || saved.objective || '').trim();
+    const how = (draft.instructions || saved.instructions || '').trim();
+    const lines = (value?: string) =>
+      value
+        ? value
+            .split('\n')
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .map((line) => `• ${line}`)
+            .join('\n')
+        : '';
+    if (step === 1)
+      return goal
+        ? `Here’s the goal I’ll work to:\n\n${goal}\n\nDoes that sound right? Tell me what to change if not.`
+        : botSetupOpening(name);
+    if (step === 2)
+      return how
+        ? `Here’s how I’ll work:\n\n${how}\n\nDoes that sound right? Tell me what to change if not.`
+        : 'How should I work? For example, how often to check, what to leave alone and what to do first.';
+    if (step === 3)
+      return 'Which apps should I use? I’ve picked the tools I think I need below. Confirm them, or tell me what to change.';
+    if (step === 4)
+      return draft.policies
+        ? `Here are the rules I’ll follow:\n\n${lines(draft.policies)}\n\nShall I use these? Tell me what to add or remove if not.`
+        : 'What must I never do, or ask you about first?';
+    if (step === 5)
+      return draft.decisions
+        ? `When I should ask you instead of guessing:\n\n${lines(draft.decisions)}\n\nDoes that sound right? The recommended settings work too if you’d rather keep things simple.`
+        : 'When should I ask you instead of guessing? The recommended settings work for most people — say yes to use them, or tell me what to change.';
+    return 'All set — have a look at the summary below and tap Finish setup when you’re happy.';
+  };
+
   const questionFor = (
     name: string,
     objective: string,
     instructions: string,
     answers: Record<string, unknown>,
-  ) => {
-    const step = stepFor(objective, instructions, answers);
-    const draft = draftOf(answers);
-    if (step === 1)
-      return draft.objective
-        ? `Here’s what I understood: “${draft.objective}”. Does that look right?`
-        : objective.trim()
-          ? `Hi, I’m ${name}. I already have this goal: “${objective.trim()}”. Is that still right?`
-          : botSetupOpening(name);
-    if (step === 2)
-      return draft.instructions
-        ? `Here’s how I’d work: “${draft.instructions}”. Does that look right?`
-        : 'How should I work? For example, how often to check, what to leave alone and what to do first.';
-    if (step === 3)
-      return 'Which apps should I use? I picked the tools I think I need below. Confirm them, or tell me what to change.';
-    if (step === 4)
-      return draft.policies
-        ? `These are the rules I’d follow: “${draft.policies}”. Shall I use them?`
-        : 'What must I never do, or ask you about first?';
-    if (step === 5)
-      return 'When should I ask you instead of guessing? The recommended settings work for most people.';
-    return 'All set. Have a look at the summary below and tap Finish setup when you’re happy.';
-  };
+  ) =>
+    compose(name, stepFor(objective, instructions, answers), draftOf(answers), {
+      objective,
+      instructions,
+    });
 
   const draftOf = (answers: Record<string, unknown>): BotSetupDraft => {
     const parsed = draftSchema.safeParse(answers.draft);
@@ -415,18 +427,27 @@ export function createBotSetup(options: {
         );
         return await fallbackNow();
       }
+      const merged = { ...draftOf(latest.current.setup_answers), ...result.data.draft };
       await fenced((client) =>
         client.query(
           "UPDATE bots SET setup_answers=setup_answers || jsonb_build_object('draft',$3::jsonb) WHERE id=$1 AND owner_id=$2 AND setup_status='pending'",
-          [
-            botId,
-            ownerId,
-            JSON.stringify({ ...draftOf(latest.current.setup_answers), ...result.data.draft }),
-          ],
+          [botId, ownerId, JSON.stringify(merged)],
         ),
       );
       options.refresh?.();
-      return result.data.reply || (await fallbackNow());
+      return compose(
+        profile.name,
+        stepFor(
+          latest.profile.objective,
+          latest.profile.instructions,
+          latest.current.setup_answers,
+        ),
+        merged,
+        {
+          objective: latest.profile.objective,
+          instructions: latest.profile.instructions,
+        },
+      );
     }
 
     async function approve(

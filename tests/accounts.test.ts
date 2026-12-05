@@ -5210,7 +5210,7 @@ describe('decision settings', { skip: !process.env.TEST_DATABASE_URL }, () => {
     const signal = new AbortController().signal;
     const objectiveOf = async () =>
       (await database.query('SELECT objective FROM bots WHERE id=$1', [chatBot])).rows[0].objective;
-    assert.match(await chat.converse({ turnId: chatTurn, signal }), /look right/);
+    assert.match(await chat.converse({ turnId: chatTurn, signal }), /sound right/);
     assert.equal(await objectiveOf(), '');
     await database.query("UPDATE messages SET role='assistant' WHERE id=$1", [chatMessage]);
     await chat.converse({ turnId: chatTurn, signal });
