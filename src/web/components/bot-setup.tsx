@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { botSetupSteps, type BotSetupResponse } from '../../shared/bot-setup';
 import type { Bot, BotToolAccess } from '../../shared/bots';
 import type { Connection, McpToolSummary } from '../../shared/contracts';
@@ -88,9 +88,13 @@ export function BotSetupCards({
   thinking?: boolean;
 }) {
   const { data, error, busy } = setup;
+  const section = useRef<HTMLElement>(null);
+  const step = Math.min(data?.step ?? 0, botSetupSteps.length);
+  useEffect(() => {
+    if (!thinking && data) section.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }, [step, thinking]);
   if (!data) return error ? <Notice>{error}</Notice> : null;
   if (thinking) return null;
-  const step = Math.min(data.step, botSetupSteps.length);
   const card =
     step === 3 ? (
       <AppsCard bot={bot} setup={setup} ask={ask} />
@@ -99,7 +103,12 @@ export function BotSetupCards({
     ) : null;
   if (!card && !error) return null;
   return (
-    <section className="setup-chat" aria-label={`${bot.name} setup`} data-analytics-private>
+    <section
+      ref={section}
+      className="setup-chat"
+      aria-label={`${bot.name} setup`}
+      data-analytics-private
+    >
       {card}
       {data.reason && step === 6 && <Notice kind="info">{data.reason}</Notice>}
       {error && <Notice>{error}</Notice>}
