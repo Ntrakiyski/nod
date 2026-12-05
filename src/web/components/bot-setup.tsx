@@ -80,27 +80,28 @@ export function BotSetupCards({
   bot,
   setup,
   ask,
-  thinking,
 }: {
   bot: Bot;
   setup: ReturnType<typeof useBotSetup>;
   ask: Ask;
-  thinking?: boolean;
 }) {
   const { data, error, busy } = setup;
   const section = useRef<HTMLElement>(null);
   const step = Math.min(data?.step ?? 0, botSetupSteps.length);
+  const apps =
+    step !== 6 &&
+    data?.answers?.appsReviewed !== true &&
+    (step === 3 || Boolean(data?.draft.apps?.length));
+  const summary = step === 6;
   useEffect(() => {
-    if (!thinking && data) section.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
-  }, [step, thinking]);
+    if (apps || summary) section.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }, [step, apps, summary]);
   if (!data) return error ? <Notice>{error}</Notice> : null;
-  if (thinking) return null;
-  const card =
-    step === 3 ? (
-      <AppsCard bot={bot} setup={setup} ask={ask} />
-    ) : step === 6 ? (
-      <SummaryCard bot={bot} setup={setup} />
-    ) : null;
+  const card = summary ? (
+    <SummaryCard bot={bot} setup={setup} />
+  ) : apps ? (
+    <AppsCard bot={bot} setup={setup} ask={ask} />
+  ) : null;
   if (!card && !error) return null;
   return (
     <section
@@ -110,7 +111,7 @@ export function BotSetupCards({
       data-analytics-private
     >
       {card}
-      {data.reason && step === 6 && <Notice kind="info">{data.reason}</Notice>}
+      {data.reason && summary && <Notice kind="info">{data.reason}</Notice>}
       {error && <Notice>{error}</Notice>}
       <div className="setup-chat-chips">
         {(data.draft.followUps ?? []).map((item) => (
