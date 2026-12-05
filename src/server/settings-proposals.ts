@@ -122,7 +122,9 @@ export function createSettingsProposals(options: {
       ? AbortSignal.any([signal, AbortSignal.timeout(45_000)])
       : AbortSignal.timeout(45_000);
     const clauses = body.text
-      .split(/\n+|(?<=[.!?])\s+/u)
+      .split(
+        /\n+|(?<=[.!?])(?<!\b(?:e\.g|i\.e|etc|vs|approx|Dr|Mr|Mrs|Ms|Prof|St|No|Inc|Ltd)\.)\s+(?=[\p{Lu}\p{N}"“'‘(])/u,
+      )
       .map((text) => text.trim())
       .filter(Boolean);
     if (!clauses.length || clauses.length > 40)
