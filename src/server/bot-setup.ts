@@ -13,7 +13,8 @@ import { ownedBotConfiguration, lockConfigurationReview } from './bot-configurat
 import { transaction } from './transaction.ts';
 import { emailDigest } from './email-approval.ts';
 import { isDeepStrictEqual } from 'node:util';
-import { withTurnLock } from './thread.ts';
+import { randomUUID } from 'node:crypto';
+import { activeThread, withTurnLock } from './thread.ts';
 
 const text = (limit: number) => z.string().trim().max(limit);
 const draftSchema = z
@@ -440,6 +441,22 @@ export function createBotSetup(options: {
   async function view(botId: string): Promise<BotSetupResponse> {
     return transaction(async (client) => {
       const current = await ownedBotConfiguration(client, ownerId, botId, true);
+      if (current.setup_status === 'pending') {
+        const name = (
+          await client.query<{ name: string }>(
+            'SELECT name FROM bots WHERE id=$1 AND owner_id=$2',
+            [botId, ownerId],
+          )
+        ).rows[0]!.name;
+        const thread = await activeThread(client, ownerId);
+        await client.query(
+          `INSERT INTO messages(id,owner_id,thread_id,role,text,bot_id,created_at)
+           SELECT $1,$2,$3,'assistant',$4,$5,
+             COALESCE((SELECT min(created_at)-interval '1 millisecond' FROM messages WHERE owner_id=$2 AND bot_id=$5),now())
+           WHERE NOT EXISTS (SELECT 1 FROM messages WHERE owner_id=$2 AND bot_id=$5 AND role='assistant' AND turn_id IS NULL)`,
+          [randomUUID(), ownerId, thread.id, botSetupOpening(name), botId],
+        );
+      }
       const snapshot = await review(client, botId);
       return {
         status: current.setup_status,

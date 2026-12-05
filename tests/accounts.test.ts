@@ -4789,6 +4789,9 @@ describe('decision settings', { skip: !process.env.TEST_DATABASE_URL }, () => {
       CREATE TABLE app_connections(id uuid PRIMARY KEY,owner_id text,slug text DEFAULT 'synthetic',account_id text DEFAULT 'synthetic-account',account_email text DEFAULT 'synthetic@example.test',configuration_id text DEFAULT 'synthetic-config',watch_revision integer DEFAULT 0,account_active boolean DEFAULT true,revoked boolean DEFAULT false);
       CREATE TABLE model_connections(id uuid PRIMARY KEY,owner_id text,status text,models jsonb);
       CREATE TABLE discovered_connections(id uuid PRIMARY KEY,owner_id text,paths jsonb);
+      CREATE TABLE threads(id uuid PRIMARY KEY,owner_id text,archived_at timestamptz);
+      CREATE UNIQUE INDEX threads_active ON threads(owner_id) WHERE archived_at IS NULL;
+      CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text,role text,text text,thread_id uuid,turn_id uuid,bot_id uuid,created_at timestamptz DEFAULT now(),hidden_at timestamptz);
       CREATE TABLE decision_settings(owner_id text PRIMARY KEY,revision integer DEFAULT 0,settings jsonb DEFAULT '{"trust":null,"read_only":null,"approval_reply":null,"access":null}',bot_overrides jsonb DEFAULT '{}');
     `);
     const ownerId = 'synthetic-bot-review-owner';
@@ -4876,6 +4879,21 @@ describe('decision settings', { skip: !process.env.TEST_DATABASE_URL }, () => {
     const initial = await setup.view(botId);
     assert.equal(initial.status, 'pending');
     assert.deepEqual(initial.review?.toolAccess, grants);
+    assert.deepEqual(
+      (
+        await database.query(
+          'SELECT role,text,turn_id FROM messages WHERE owner_id=$1 AND bot_id=$2 ORDER BY created_at,id',
+          [ownerId, botId],
+        )
+      ).rows,
+      [
+        {
+          role: 'assistant',
+          text: 'Hi, I’m Synthetic. Tell me in 1–2 sentences what you’d like me to do for you.',
+          turn_id: null,
+        },
+      ],
+    );
     await database.query('UPDATE app_connections SET watch_revision=watch_revision+1 WHERE id=$1', [
       connectionId,
     ]);
